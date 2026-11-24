@@ -443,15 +443,14 @@ impl App {
     }
 
     /// After anything that may change the model: reload tree, shapes and the open property list.
+    /// The properties are asked for once the tree is back (see `on_tree`): the change may have
+    /// removed the selected object (an undo of the feature just made), and asking about it
+    /// before the tree drops it from the selection would be an error.
     fn refresh(&mut self) {
         self.gizmos.clear();
         self.validation.dirty = true;
         self.request("tree", json!({}), Pending::Tree);
         self.request("scene", json!({}), Pending::Scene { fit: false });
-        if let Some(sel) = &self.selection {
-            let obj = sel.obj.clone();
-            self.request("props", json!({ "obj": obj }), Pending::Props);
-        }
     }
 
     fn undo(&mut self, redo: bool) -> Option<u64> {
@@ -728,7 +727,7 @@ impl App {
                     self.command = None;
                     self.modified = true;
                     if let Some(made) = v["created"].as_str() {
-                        // `refresh` asks for its properties.
+                        // Its properties are asked for with the tree `refresh` asks for.
                         self.selection = Some(Selection { obj: made.to_string(), sub: None, face_id: 0 });
                         self.props = None;
                         self.edits.clear();
@@ -797,6 +796,8 @@ impl App {
         if self.selection.as_ref().is_some_and(|s| !t.nodes.contains_key(&s.obj)) {
             self.selection = None;
             self.props = None;
+        } else if let Some(obj) = self.selection.as_ref().map(|s| s.obj.clone()) {
+            self.request("props", json!({ "obj": obj }), Pending::Props);
         }
         self.tree = t;
         self.sync_scans();
@@ -1963,7 +1964,8 @@ impl App {
             }
             Stage::FilletUndo => {
                 let gone = t.report["fillet"].as_str().is_some_and(|f| !self.tree.nodes.contains_key(f));
-                t.log("undo the fillet", json!({ "gone": gone, "undo": self.tree.undo, "redo": self.tree.redo }));
+                // The fillet was selected when it was undone: nothing may be asked about it after.
+                t.log("undo the fillet", json!({ "gone": gone, "undo": self.tree.undo, "redo": self.tree.redo, "selected": self.selection.as_ref().map(|s| &s.obj), "error": self.error }));
                 t.stage = Stage::FaceAlt;
             }
             Stage::FaceAlt => {
@@ -1998,11 +2000,14 @@ impl App {
                 t.stage = Stage::HandleDrag;
             }
             Stage::HandleDrag => {
-                // Fillet from the ribbon on the edge; its arrow and preview come with the next frames.
+                // Chamfer on the edge as the marking menu starts it (the wheel's own steps are
+                // above), its size box focused; its arrow and preview come with the next frames.
                 let obj = t.report["part"].as_str().unwrap_or("").to_string();
                 let picked = self.selftest_click(&obj, false, ctx.pixels_per_point());
-                self.start_command(Op::Fillet);
-                t.log("fillet on an edge", json!({ "picked": picked.map(|p| p.0), "command": self.command.as_ref().map(|c| c.op.title()) }));
+                if let Some((_, at)) = &picked {
+                    self.marking_pick(Op::Chamfer, *at);
+                }
+                t.log("chamfer on an edge", json!({ "picked": picked.map(|p| p.0), "command": self.command.as_ref().map(|c| c.op.title()) }));
                 t.stage = Stage::HandleGrab;
             }
             Stage::HandleGrab => {
@@ -2035,6 +2040,8 @@ impl App {
                 let mut state = self.selftest_handle();
                 state["frame"] = shot;
                 state["size"] = json!(self.command.as_ref().map(|c| c.amount()));
+                state["size_box"] = self.marking_state()["size_box"].clone();
+                state["typing"] = json!(ctx.egui_wants_keyboard_input());
                 t.log("dragged along the arrow", state);
                 if let Some(to) = t.edge_at {
                     t.inject.events.push(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
@@ -2044,8 +2051,35 @@ impl App {
             Stage::HandleDone => {
                 let mut state = self.selftest_handle();
                 state["size"] = json!(self.command.as_ref().map(|c| c.amount()));
+                state["size_box"] = self.marking_state()["size_box"].clone();
                 t.log("let go", state);
+                // The size is selected again: "3" replaces it, and the box's OK (Enter was tried
+                // with the wheel's fillet) makes the chamfer.
+                t.inject.events.push(egui::Event::Text("3".into()));
+                t.stage = Stage::ChamferOk;
+            }
+            Stage::ChamferOk => {
+                let state = self.marking_state()["size_box"].clone();
+                t.log("3 typed after the drag", state.clone());
+                match (state["ok"][0].as_f64(), state["ok"][1].as_f64()) {
+                    (Some(x), Some(y)) => {
+                        let at = egui::pos2(x as f32, y as f32);
+                        let button = |down| egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE };
+                        t.inject.events.extend([egui::Event::PointerMoved(at), button(true), button(false)]);
+                        t.stage = Stage::ChamferTyped;
+                    }
+                    _ => t.stage = Stage::Done,
+                }
+            }
+            Stage::ChamferTyped => {
+                let made = self.selection.as_ref().map(|s| s.obj.clone());
+                let kind = made.as_ref().and_then(|m| self.tree.nodes.get(m)).map(|n| n.kind.clone());
+                let size = self.props.as_ref().and_then(|p| p["props"].as_array()?.iter().find(|q| q["name"] == "Size").map(|q| q["text"].clone()));
+                t.log("OK clicked", json!({ "made": made, "type": kind, "size": size, "dialog_open": self.command.is_some(), "error": self.error }));
                 t.inject.focus = false;
+                if kind.as_deref() == Some("PartDesign::Chamfer") {
+                    self.undo(false);
+                }
                 self.command = None;
                 t.stage = Stage::Done;
             }

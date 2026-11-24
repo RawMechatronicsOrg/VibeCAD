@@ -74,6 +74,10 @@ struct SizeBox {
     text: String,
     /// Take the keyboard (and select the text) in the next frame.
     focus: bool,
+    /// The arrow was being dragged last frame.
+    dragged: bool,
+    /// Where its OK button was drawn last frame.
+    ok: Option<Rect>,
 }
 
 impl Gizmos {
@@ -528,16 +532,16 @@ impl App {
 
     /// A choice of the marking menu: its command starts on the selection, as from the ribbon,
     /// and the box for its size opens where the wheel was.
-    fn marking_pick(&mut self, op: Op, at: Pos2) {
+    pub(super) fn marking_pick(&mut self, op: Op, at: Pos2) {
         self.start_command(op);
         if let Some(c) = self.command.as_ref().filter(|c| c.op == op) {
-            self.gizmos.size = Some(SizeBox { at, op, text: trim(c.amount()), focus: true });
+            self.gizmos.size = Some(SizeBox { at, op, text: trim(c.amount()), focus: true, dragged: false, ok: None });
         }
     }
 
-    /// The size box of the command the marking menu started: Enter makes the command's step
-    /// with the size typed, as its dialog's OK does; Esc closes the command. Gone once the
-    /// command is.
+    /// The size box of the command the marking menu started: Enter, or its OK button, makes the
+    /// command's step with the size typed, as its dialog's OK does; Esc closes the command. Gone
+    /// once the command is.
     fn size_box(&mut self, ctx: &egui::Context) {
         let (Some(b), Some(c)) = (self.gizmos.size.as_mut(), self.command.as_mut()) else {
             self.gizmos.size = None;
@@ -547,6 +551,13 @@ impl App {
             self.gizmos.size = None;
             return;
         }
+        // While the arrow is dragged the box shows its size, focused or not; once let go the
+        // size is selected, so that typing replaces it.
+        let dragging = self.gizmos.drag.is_some();
+        if b.dragged && !dragging {
+            b.focus = true;
+        }
+        b.dragged = dragging;
         let mut done: Option<bool> = None;
         let id = egui::Id::unique("marking-size");
         egui::Area::new(id.with("box")).fixed_pos(b.at + egui::vec2(14.0, 10.0)).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -555,6 +566,11 @@ impl App {
                     ui.label(egui::RichText::new(format!("{} {}", b.op.title(), b.op.amount_name().to_lowercase())).small().weak());
                     let r = ui.add(egui::TextEdit::singleline(&mut b.text).id(id).desired_width(70.0));
                     ui.label("mm");
+                    let ok = ui.button("OK").on_hover_text("Make it, as Enter does");
+                    b.ok = Some(ok.rect);
+                    if ok.clicked() {
+                        done = Some(true);
+                    }
                     if b.focus {
                         r.request_focus();
                         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
@@ -563,15 +579,16 @@ impl App {
                         }
                         b.focus = false;
                     }
-                    if r.changed() {
-                        // The arrow on the edge follows what is typed.
+                    if r.changed() && !dragging {
+                        // The arrow on the edge follows what is typed (Enter included: the box
+                        // loses the keyboard in the frame it takes the last key).
                         if let Some(v) = size_of(&b.text) {
                             *c.amount_mut() = v;
                         }
-                    } else if !r.has_focus() {
-                        b.text = trim(c.amount()); // the arrow was dragged
+                    } else if dragging || !r.has_focus() {
+                        b.text = trim(c.amount()); // the arrow is, or was, dragged
                     }
-                    if r.lost_focus() {
+                    if r.lost_focus() && done.is_none() {
                         let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                         if enter || esc {
                             done = Some(enter);
@@ -654,7 +671,7 @@ impl App {
                 "choices": w.choices.iter().map(|o| o.label()).collect::<Vec<_>>(),
                 "what": w.what,
             })),
-            "size_box": self.gizmos.size.as_ref().map(|b| json!({ "op": b.op.label(), "text": b.text })),
+            "size_box": self.gizmos.size.as_ref().map(|b| json!({ "op": b.op.label(), "text": b.text, "ok": b.ok.map(|r| [r.center().x, r.center().y]) })),
         })
     }
 }

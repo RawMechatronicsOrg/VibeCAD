@@ -49,6 +49,9 @@ pub enum Stage {
     HandleMove,
     HandleMoved,
     HandleDone,
+    /// A size typed in the box after the drag, its OK clicked: the chamfer made, then undone.
+    ChamferOk,
+    ChamferTyped,
     Done,
 }
 

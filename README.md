@@ -227,8 +227,8 @@ That opens Extrude with the distance dragged; the solid it would add shows in bl
 would cut in red, and OK (or Enter) makes it. The Extrude dialog has the same arrow. Fillet and
 Chamfer have one on their first edge for the radius or size, pointing where the round or the
 bevel goes: into the part at an edge that sticks out, out of it at an inside corner. Dragging
-along it makes the size larger, and the faces the fillet or chamfer would add show in blue,
-following the drag; the label says when FreeCAD cannot make that size. The worker makes them
+along it makes the size larger, and the faces the fillet or chamfer would add show as a faint
+blue tint with a blue outline, so the part shows through, following the drag; the label says when FreeCAD cannot make that size. The worker makes them
 on a copy of the shape (`fillet_preview`), so the document does not change until OK. Values
 snap to round steps that follow the zoom. The edges come from the worker on
 demand (`edges`: per edge its polyline, the faces it bounds, the way out of its corner and
@@ -240,7 +240,8 @@ opens around the pointer with the commands for what is picked. Move the pointer 
 light it and let Alt go (or click) to start it; let go in the middle, or press Esc, and nothing
 happens. For an edge the wheel holds Fillet (left) and Chamfer (right). The command starts as
 from the ribbon, with the edge in its dialog and the arrow on the edge, and a box by the pointer
-takes the radius or size: type it, Enter makes the fillet or chamfer (one undoable step, the
+takes the radius or size. It shows the size the arrow is dragged to, and once the arrow is let
+go the size is selected, so typing replaces it: type it, Enter (or the OK beside it) makes the fillet or chamfer (one undoable step, the
 same `fillet` request as the dialog's OK), Esc closes the command. Over a face Alt shows its
 push-pull arrow instead; over a corner or a whole part it does nothing yet. Alt with Ctrl or
 Shift, or with a text field being typed in, opens nothing.
@@ -581,7 +582,8 @@ picks faces (a grid of points and two inside the first object's box), selects `P
 modelling commands, draws and dimensions a sketch, clicks on an edge and on a corner, and makes
 a 2 mm fillet from the marking menu with Alt, pointer moves and keys given to the window as
 input (then undoes it), holds Alt over a face for its arrow, drags a fillet's arrow with the
-pointer and checks that the size and the preview follow, writes frames as BMP (`5-edge`,
+pointer (a chamfer started as the marking menu starts it) and checks that the size, the
+preview and the size box follow, types 3, clicks the box's OK and checks the 3 mm chamfer, writes frames as BMP (`5-edge`,
 `6-vertex`, `7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag` are the whole window) and `report.json` to `<dir>`, and quits. The
 report's `load` entry is the timeline of the first scene (boxes, first meshes, all meshes, in
 ms after the request, and the worker's cache hits); `perf` gives the GPU memory of the scene,
