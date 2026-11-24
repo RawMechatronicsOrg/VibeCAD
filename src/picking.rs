@@ -168,6 +168,46 @@ pub fn projector(view_proj: Mat4, rect: Rect) -> impl Fn(Vec3) -> Option<Pos2> {
     }
 }
 
+/// The line of sight through `pos` in the view `rect`: a point on it and its direction, in
+/// document coordinates.
+pub fn unproject(view_proj: Mat4, rect: Rect, pos: Pos2) -> Option<(Vec3, Vec3)> {
+    let inv = view_proj.inverse();
+    let x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+    let y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+    let (a, b) = (inv.project_point3(Vec3::new(x, y, 0.1)), inv.project_point3(Vec3::new(x, y, 0.6)));
+    let dir = (b - a).normalize_or_zero();
+    (a.is_finite() && dir != Vec3::ZERO).then_some((a, dir))
+}
+
+/// Where the line of sight `ray` meets the plane of a flat face, put on the face: the nearest
+/// point of its border when the line meets the plane off the face (or in a hole). None when the
+/// line runs along the plane.
+pub fn point_on_face(f: &FaceInfo, ray: (Vec3, Vec3)) -> Option<Vec3> {
+    let (origin, dir) = ray;
+    let along = dir.dot(f.normal);
+    if along.abs() < 1e-6 {
+        return None;
+    }
+    let p = origin + dir * ((f.center - origin).dot(f.normal) / along);
+    let inside = f.triangles.iter().any(|t| {
+        let [a, b, c] = t.map(|i| f.points[i as usize]);
+        let side = |u: Vec3, v: Vec3| (v - u).cross(p - u).dot(f.normal);
+        let (s1, s2, s3) = (side(a, b), side(b, c), side(c, a));
+        (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0)
+    });
+    if inside {
+        return Some(p);
+    }
+    f.border
+        .iter()
+        .map(|s| {
+            let (a, b) = (f.points[s[0] as usize], f.points[s[1] as usize]);
+            let t = if (b - a).length_squared() > 0.0 { ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+            a + (b - a) * t
+        })
+        .min_by(|x, y| x.distance_squared(p).total_cmp(&y.distance_squared(p)))
+}
+
 pub fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
@@ -355,6 +395,24 @@ mod tests {
         assert_eq!((p.len(), p[0].triangles.len(), p[0].border.len()), (1, 2, 4));
         let e = parse_edges(&json!({ "edges": [{ "i": 1, "faces": [0, 1], "points": [[0, 0, 0], [0, 0, 1]], "mid": [0, 0, 0.5], "out": [1, 0, 0], "convex": false }] }));
         assert!(!e[0].convex);
+    }
+
+    #[test]
+    fn a_point_under_the_pointer_lands_on_the_face_or_its_border() {
+        // A 10 x 10 square at z = 2, seen straight down.
+        let f = parse_face(&json!({ "obj": "P", "sub": "Face1", "planar": true, "center": [5, 5, 2], "normal": [0, 0, 1],
+            "points": [[0, 0, 2], [10, 0, 2], [10, 10, 2], [0, 10, 2]], "triangles": [[0, 1, 2], [0, 2, 3]] }))
+        .unwrap();
+        let down = |x: f32, y: f32| (Vec3::new(x, y, 50.0), Vec3::new(0.0, 0.0, -1.0));
+        assert!(point_on_face(&f, down(3.0, 7.0)).unwrap().distance(Vec3::new(3.0, 7.0, 2.0)) < 1e-5);
+        assert!(point_on_face(&f, down(15.0, 4.0)).unwrap().distance(Vec3::new(10.0, 4.0, 2.0)) < 1e-5, "off the face: its border");
+        assert!(point_on_face(&f, (Vec3::new(0.0, 0.0, 5.0), Vec3::X)).is_none(), "along the plane");
+        // The pointer's line of sight through a view looking down -z.
+        let vp = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)) * Mat4::from_scale(Vec3::new(0.1, 0.1, -0.01));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+        let (o, d) = unproject(vp, rect, pos2(150.0, 50.0)).unwrap();
+        let hit = o + d * ((2.0 - o.z) / d.z);
+        assert!(hit.distance(Vec3::new(5.0, 5.0, 2.0)) < 1e-3, "{hit}");
     }
 
     #[test]

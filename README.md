@@ -221,8 +221,10 @@ the sketch, as Finish sketch does; the sketch stays selected, so Extrude takes i
 click picks it (`Vertex2`). Only edges and corners of the faces under and around the cursor
 count, so those hidden behind the part are not picked. Corners are picked with no command open;
 a command that takes edges takes edges only. In Fillet and Chamfer each click on an edge adds it or takes it
-out again. While Alt is held, a selected flat face carries an arrow along its normal: drag it to
-push or pull the face, as Fusion's press-pull does (Alt may be let go once the drag has begun).
+out again. While Alt is held, a selected flat face carries an arrow along its normal, standing
+where the pointer was on the face when Alt went down (on the nearest point of its border when
+the pointer was off it); it stays there while the pointer moves on. Drag it to push or pull the
+face, as Fusion's press-pull does (Alt may be let go once the drag has begun).
 That opens Extrude with the distance dragged; the solid it would add shows in blue, what it
 would cut in red, and OK (or Enter) makes it. The Extrude dialog has the same arrow. Fillet and
 Chamfer have one on their first edge for the radius or size, pointing where the round or the
@@ -581,15 +583,17 @@ picks faces (a grid of points and two inside the first object's box), selects `P
 `Length` to 12, undoes, extrudes the top face and puts a construction plane over it through the
 modelling commands, draws and dimensions a sketch, clicks on an edge and on a corner, and makes
 a 2 mm fillet from the marking menu with Alt, pointer moves and keys given to the window as
-input (then undoes it), holds Alt over a face for its arrow, drags a fillet's arrow with the
-pointer (a chamfer started as the marking menu starts it) and checks that the size, the
-preview and the size box follow, types 3, clicks the box's OK and checks the 3 mm chamfer, writes frames as BMP (`5-edge`,
-`6-vertex`, `7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag` are the whole window) and `report.json` to `<dir>`, and quits. The
-report's `load` entry is the timeline of the first scene (boxes, first meshes, all meshes, in
-ms after the request, and the worker's cache hits); `perf` gives the GPU memory of the scene,
-the time to decode and upload it, the objects and triangles drawn and the time per frame (30
-frames drawn and waited for) for the fitted and the zoomed view. It also runs on other
-documents, where the `Pad` steps just report an error.
+input (then undoes it), holds Alt over a face and checks that its arrow stands under the
+pointer, stays there when the pointer moves, stands on the border when Alt goes down off the
+face, and drags into an extrude, drags a fillet's arrow with the pointer (a chamfer started as
+the marking menu starts it) and checks that the size, the preview and the size box follow, types
+3, clicks the box's OK and checks the 3 mm chamfer, writes frames as BMP (`5-edge`, `6-vertex`,
+`7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag`, `11-alt-off-face` are the whole window)
+and `report.json` to `<dir>`, and quits. The report's `load` entry is the timeline of the first
+scene (boxes, first meshes, all meshes, in ms after the request, and the worker's cache hits);
+`perf` gives the GPU memory of the scene, the time to decode and upload it, the objects and
+triangles drawn and the time per frame (30 frames drawn and waited for) for the fitted and the
+zoomed view. It also runs on other documents, where the `Pad` steps just report an error.
 
 ## Limits
 

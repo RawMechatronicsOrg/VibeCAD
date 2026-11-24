@@ -57,6 +57,10 @@ pub(super) struct Gizmos {
     /// faces it would add, or None when FreeCAD could not make it), and the request on its way.
     preview: Option<(Value, Option<Vec<Patch>>)>,
     preview_asked: Option<Value>,
+    /// Where the push-pull arrow stands on the face (its object and name, a point on it): the
+    /// point under the pointer when Alt went down, kept while the arrow is dragged and the
+    /// extrude it started is open.
+    anchor: Option<(String, String, Vec3)>,
 }
 
 /// The marking menu on screen.
@@ -87,6 +91,7 @@ impl Gizmos {
         self.vertices.clear();
         self.preview = None;
         self.preview_asked = None;
+        self.anchor = None;
         self.hover_vertex = None;
         self.asked_edges.clear();
         self.face = None;
@@ -211,7 +216,8 @@ impl App {
                 let (obj, sub) = c.extrude_face()?;
                 let f = planar_face(obj, sub)?;
                 let d = c.amount();
-                Some(Handle { base: f.center + f.normal * d as f32, dir: f.normal, value: d, starts_extrude: false, positive: false })
+                let at = self.anchor_on(obj, sub).unwrap_or(f.center);
+                Some(Handle { base: at + f.normal * d as f32, dir: f.normal, value: d, starts_extrude: false, positive: false })
             }
             Some(c) if matches!(c.op, Op::Fillet | Op::Chamfer) => {
                 let (obj, picked) = c.picked_edges()?;
@@ -230,8 +236,43 @@ impl App {
                 }
                 let (obj, sub) = self.wanted_face()?;
                 let f = planar_face(&obj, &sub)?;
-                Some(Handle { base: f.center, dir: f.normal, value: 0.0, starts_extrude: true, positive: false })
+                let at = self.anchor_on(&obj, &sub).unwrap_or(f.center);
+                Some(Handle { base: at, dir: f.normal, value: 0.0, starts_extrude: true, positive: false })
             }
+        }
+    }
+
+    /// The push-pull arrow's place on the face `obj`.`sub`, if it has one there.
+    fn anchor_on(&self, obj: &str, sub: &str) -> Option<Vec3> {
+        self.gizmos.anchor.as_ref().filter(|(o, s, _)| o == obj && s == sub).map(|a| a.2)
+    }
+
+    /// Put the push-pull arrow under the pointer when Alt goes down over a selected flat face:
+    /// the point of the face the pointer is over, or the nearest point of its border when the
+    /// pointer is off it. It stays there while Alt is held, and while the extrude it starts is
+    /// open; it does not follow the pointer.
+    fn place_anchor(&mut self, ctx: &egui::Context) {
+        let alt = ctx.input(|i| i.modifiers.alt);
+        let extruding = self.command.as_ref().is_some_and(|c| c.op == Op::Extrude) || self.gizmos.drag.is_some();
+        if !alt && !extruding {
+            self.gizmos.anchor = None;
+            return;
+        }
+        if self.command.is_some() {
+            return;
+        }
+        let Some((obj, sub)) = self.wanted_face() else { return };
+        if self.anchor_on(&obj, &sub).is_some() {
+            return;
+        }
+        let at = (|| {
+            let f = self.gizmos.face.as_ref().filter(|f| f.obj == obj && f.sub == sub && f.planar)?;
+            let (view_proj, rect) = self.gizmos.view?;
+            let pointer = ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))?;
+            picking::point_on_face(f, picking::unproject(view_proj, rect, pointer)?)
+        })();
+        if let Some(at) = at {
+            self.gizmos.anchor = Some((obj, sub, at));
         }
     }
 
@@ -246,6 +287,8 @@ impl App {
 
     /// A press on a handle's arrow drags it instead of the camera. True while it does.
     pub(super) fn drag_handle(&mut self, ui: &egui::Ui, resp: &egui::Response) -> bool {
+        // Before the handle is looked for: where the push-pull arrow stands this frame.
+        self.place_anchor(ui.ctx());
         let Some(project) = self.project() else { return false };
         if self.command.is_none() {
             self.gizmos.drag = None; // Esc closed the command mid-drag
@@ -657,7 +700,8 @@ impl App {
             Some(json!({ "extrude": h.starts_extrude, "value": h.value, "tail": [tail.x, tail.y], "tip": [tip.x, tip.y] }))
         });
         let preview = self.gizmos.preview.as_ref().map(|(args, faces)| json!({ "size": args["size"], "faces": faces.as_ref().map(Vec::len) }));
-        json!({ "arrow": arrow, "preview": preview })
+        let anchor = self.gizmos.anchor.as_ref().map(|a| a.2.to_array());
+        json!({ "arrow": arrow, "preview": preview, "anchor": anchor })
     }
 
     /// The marking menu and its size box as they stand.

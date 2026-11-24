@@ -1973,8 +1973,15 @@ impl App {
                 let (w, h) = self.renderer.size().unwrap_or((1, 1));
                 let mut points = vec![(0.62f32, 0.70f32)];
                 points.extend(self.geometry_points());
-                let hit = points.into_iter().find_map(|(fx, fy)| self.face_at((w as f32 * fx) as u32, (h as f32 * fy) as u32));
-                t.log("face for push-pull", json!({ "picked": hit.as_ref().map(|h| &h.1) }));
+                let ppp = ctx.pixels_per_point();
+                let view = self.view_rect.map_or(egui::Pos2::ZERO, |r| r.min);
+                let hit = points.into_iter().find_map(|(fx, fy)| {
+                    let (px, py) = (w as f32 * fx, h as f32 * fy);
+                    self.face_at(px as u32, py as u32).map(|hit| (hit, view + egui::vec2(px, py) / ppp))
+                });
+                t.face_at = hit.as_ref().map(|h| h.1);
+                let hit = hit.map(|h| h.0);
+                t.log("face for push-pull", json!({ "picked": hit.as_ref().map(|h| &h.1), "pointer": t.face_at.map(|p| [p.x, p.y]) }));
                 self.select(hit.map(|h| h.0));
                 // The undo changed the model: the part's edges are asked again, for the fillet steps.
                 let part = t.report["part"].as_str().unwrap_or("").to_string();
@@ -1983,7 +1990,11 @@ impl App {
             }
             Stage::FaceAltCheck => {
                 t.log("face, no Alt", self.selftest_handle());
+                // Alt down with the pointer on the face: the arrow stands there.
                 t.inject.focus = true;
+                if let Some(p) = t.face_at {
+                    t.inject.events.push(egui::Event::PointerMoved(p));
+                }
                 t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::ALT));
                 t.stage = Stage::FaceAltShot;
             }
@@ -1996,7 +2007,82 @@ impl App {
                 state["frame"] = shot;
                 state["wheel"] = self.marking_state()["wheel"].clone();
                 t.log("face, Alt held", state);
+                // The pointer moves on, Alt still held: the arrow stays.
+                if let Some(p) = t.face_at {
+                    t.inject.events.push(egui::Event::PointerMoved(p + egui::vec2(400.0, -250.0)));
+                }
+                t.stage = Stage::FaceAltMoved;
+            }
+            Stage::FaceAltMoved => {
+                t.log("pointer moved off the face, Alt held", self.selftest_handle());
                 t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                t.stage = Stage::FaceAltOff;
+            }
+            Stage::FaceAltOff => {
+                t.log("Alt let go", self.selftest_handle());
+                // Alt down again with the pointer off the face: the arrow stands on its border.
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::ALT));
+                t.stage = Stage::FaceAltBorder;
+            }
+            Stage::FaceAltBorder => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "11-alt-off-face.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                let mut state = self.selftest_handle();
+                state["frame"] = shot;
+                t.log("Alt down off the face", state);
+                // Alt up, the pointer back on the face (away from the panels), Alt down again.
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                if let Some(p) = t.face_at {
+                    t.inject.events.push(egui::Event::PointerMoved(p));
+                }
+                t.stage = Stage::FaceAltBack;
+            }
+            Stage::FaceAltBack => {
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::ALT));
+                t.stage = Stage::FaceDragStart;
+            }
+            Stage::FaceDragStart => {
+                let state = self.selftest_handle();
+                t.log("Alt down on the face again", state.clone());
+                // The arrow pressed and dragged 40 points along: an extrude, the arrow still there.
+                let at = |k: &str| Some(egui::pos2(state["arrow"][k][0].as_f64()? as f32, state["arrow"][k][1].as_f64()? as f32));
+                match (at("tail"), at("tip")) {
+                    (Some(tail), Some(tip)) => {
+                        let grab = tail + (tip - tail) * 0.5;
+                        t.face_at = Some(grab + (tip - tail).normalized() * 40.0);
+                        let button = |down| egui::Event::PointerButton { pos: grab, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::ALT };
+                        t.inject.events.extend([egui::Event::PointerMoved(grab), button(true)]);
+                        t.stage = Stage::FaceDragMove;
+                    }
+                    _ => {
+                        t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                        t.stage = Stage::HandleDrag;
+                    }
+                }
+            }
+            Stage::FaceDragMove => {
+                if let Some(to) = t.face_at {
+                    t.inject.events.push(egui::Event::PointerMoved(to));
+                }
+                t.stage = Stage::FaceDragged;
+            }
+            Stage::FaceDragged => {
+                let mut state = self.selftest_handle();
+                state["command"] = json!(self.command.as_ref().map(|c| (c.op.title(), c.amount())));
+                t.log("push-pull dragged", state);
+                if let Some(to) = t.face_at {
+                    t.inject.events.push(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT });
+                }
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                t.stage = Stage::FaceDragDone;
+            }
+            Stage::FaceDragDone => {
+                let mut state = self.selftest_handle();
+                state["command"] = json!(self.command.as_ref().map(|c| (c.op.title(), c.amount())));
+                t.log("let go, Alt up", state);
+                self.command = None;
                 t.stage = Stage::HandleDrag;
             }
             Stage::HandleDrag => {

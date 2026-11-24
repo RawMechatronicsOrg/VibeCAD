@@ -38,10 +38,19 @@ pub enum Stage {
     SizeType,
     Filleted,
     FilletUndo,
-    /// A flat face picked: its push-pull arrow, without Alt and with it held.
+    /// A flat face picked: its push-pull arrow, without Alt and with it held (under the pointer,
+    /// then on the border when Alt goes down off the face), then dragged into an extrude.
     FaceAlt,
     FaceAltCheck,
     FaceAltShot,
+    FaceAltMoved,
+    FaceAltOff,
+    FaceAltBorder,
+    FaceAltBack,
+    FaceDragStart,
+    FaceDragMove,
+    FaceDragged,
+    FaceDragDone,
     /// Fillet on an edge: its arrow pressed and dragged along by the pointer, the preview
     /// following, then let go.
     HandleDrag,
@@ -82,13 +91,15 @@ pub struct SelfTest {
     pub inject: Inject,
     /// Where the picked edge is on screen, for the marking menu.
     pub edge_at: Option<eframe::egui::Pos2>,
+    /// Where the pointer is put on the picked face, then where its arrow is dragged to.
+    pub face_at: Option<eframe::egui::Pos2>,
 }
 
 impl SelfTest {
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("VIBECAD_SELFTEST")?);
         std::fs::create_dir_all(&dir).ok()?;
-        Some(SelfTest { dir, stage: Stage::WaitScene, report: json!({ "steps": [] }), frames_idle: 0, seen_boxes: false, seen_partial: false, window: Window::default(), shot_asked: false, inject: Inject::default(), edge_at: None })
+        Some(SelfTest { dir, stage: Stage::WaitScene, report: json!({ "steps": [] }), frames_idle: 0, seen_boxes: false, seen_partial: false, window: Window::default(), shot_asked: false, inject: Inject::default(), edge_at: None, face_at: None })
     }
 
     pub fn log(&mut self, step: &str, data: Value) {
