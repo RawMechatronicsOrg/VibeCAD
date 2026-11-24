@@ -1,6 +1,7 @@
 //! `VIBECAD_SELFTEST=<dir>`: drive the window through zoom, pick, select, edit, undo, an extrude,
 //! a construction plane, a sketch drawn in sketch mode (with a picture of the whole window),
-//! clicks on an edge and a corner, and a fillet made from the marking menu, with the same code
+//! clicks on an edge and a corner, a fillet made from the marking menu, a box on a face and a
+//! revolve about a sketch line clicked in the view, with the same code
 //! the mouse and the property panel use (the marking menu with Alt, pointer and keys given to
 //! the window as input), write frames as BMP and a `report.json`, then quit. The edit steps are
 //! meant for the sample `examples/plate.FCStd` (a Pad under a Pocket); the view and performance
@@ -61,6 +62,17 @@ pub enum Stage {
     /// A size typed in the box after the drag, its OK clicked: the chamfer made, then undone.
     ChamferOk,
     ChamferTyped,
+    /// Box with the plate's top face selected: its dialog (Join, 20 mm), OK, the box made,
+    /// undone.
+    SolidsBox,
+    SolidsBoxShot,
+    SolidsBoxMade,
+    /// A sketch in the body on XZ, Revolve with it selected, its axis picked by a click on the
+    /// sketch's line on the Z axis, OK: a Revolution, undone.
+    SolidsRevolve,
+    SolidsAxis,
+    SolidsAxisShot,
+    SolidsRevolved,
     Done,
 }
 

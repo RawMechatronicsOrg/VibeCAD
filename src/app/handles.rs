@@ -189,6 +189,9 @@ impl App {
         let edge_or_corner = |x: &str| x.starts_with("Edge") || x.starts_with("Vertex");
         objs.extend(self.selection.as_ref().filter(|s| s.sub.as_deref().is_some_and(edge_or_corner)).map(|s| s.obj.clone()));
         objs.extend(self.command.as_ref().and_then(|c| c.picked_edges()).map(|(o, _)| o.to_string()));
+        if self.command.as_ref().is_some_and(|c| c.wants_sketches()) {
+            objs.extend(self.shown_sketches());
+        }
         for obj in objs {
             self.ask_edges(&obj);
         }
@@ -361,6 +364,33 @@ impl App {
             (sel.obj, edge)
         });
         self.gizmos.hover_vertex = corner;
+        if let Some((sketch, line)) = self.sketch_line_near(pos) {
+            self.gizmos.hover = Some((sketch, Some(line)));
+            self.gizmos.hover_vertex = None;
+        }
+    }
+
+    /// The sketches the view draws: a command that takes a sketch picks one by a click on its line.
+    fn shown_sketches(&self) -> Vec<String> {
+        let Some(scene) = self.scene.as_ref() else { return Vec::new() };
+        scene.by_obj.keys().filter(|o| self.tree.nodes.get(*o).is_some_and(|n| n.kind == super::SKETCH)).cloned().collect()
+    }
+
+    /// The line of a shown sketch within reach of `pos`, when the open command takes sketches
+    /// (a profile, sections, a path) or their lines (an axis).
+    fn sketch_line_near(&self, pos: Pos2) -> Option<(String, u32)> {
+        if !self.command.as_ref().is_some_and(|c| c.wants_sketches()) {
+            return None;
+        }
+        let project = self.project()?;
+        self.shown_sketches()
+            .into_iter()
+            .filter_map(|sk| {
+                let e = picking::nearest_edge(self.gizmos.edges.get(&sk)?, |_| true, &project, pos, EDGE_REACH)?;
+                Some((picking::edge_distance(e, &project, pos), e.index, sk))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i, sk)| (sk, i))
     }
 
     /// The faces `hits` (picked under and around the cursor) name, 0-based, of the first one's
@@ -400,6 +430,13 @@ impl App {
         let plane = self.plane_at(pos);
         if plane.is_some() && self.command.as_ref().is_some_and(|c| c.wants_plane()) {
             self.picked(plane);
+            return;
+        }
+        // A line of a sketch, for a command that takes sketches: drawn over the faces, it wins.
+        if let Some((sketch, line)) = self.sketch_line_near(pos) {
+            let label = self.tree.nodes.get(&sketch).map_or(sketch.as_str(), |n| n.label.as_str()).to_string();
+            self.info = Some(format!("picked {label}.Edge{line}"));
+            self.picked(Some(Selection { obj: sketch, sub: Some(format!("Edge{line}")), face_id: 0 }));
             return;
         }
         // The face under the cursor, then those a few points around it: an edge on the
@@ -690,6 +727,17 @@ impl App {
             }
         }
         None
+    }
+
+    /// Click the middle of the line of `sketch` whose points all pass `keep`, as the pointer
+    /// would: the line picked (as "EdgeN") and where it was clicked, or None.
+    pub(super) fn selftest_click_line(&mut self, sketch: &str, keep: impl Fn(Vec3) -> bool, ppp: f32) -> Option<(String, [f32; 2])> {
+        let (project, rect) = (self.project()?, self.gizmos.view?.1);
+        let e = self.gizmos.edges.get(sketch)?.iter().find(|e| e.points.iter().all(|p| keep(*p)))?;
+        let (index, at) = (e.index, project(e.mid)?);
+        self.click_view(at, ((at.x - rect.min.x) * ppp) as u32, ((at.y - rect.min.y) * ppp) as u32, ppp);
+        let sub = self.selection.as_ref().filter(|s| s.obj == sketch).and_then(|s| s.sub.clone());
+        (sub.as_deref() == Some(format!("Edge{index}").as_str())).then(|| (sub.unwrap_or_default(), [at.x, at.y]))
     }
 
     /// The handle shown now, where its arrow is on screen, and the fillet preview.

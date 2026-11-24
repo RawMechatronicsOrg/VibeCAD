@@ -300,10 +300,205 @@ def test_copy_delete(s):
     print("copy (independent and linked), delete (body, link, middle feature), refused while used")
 
 
+def volume(s, name):
+    """The volume of an object's shape, measured by a script that changes nothing."""
+    return s.call("script", code="result = doc.getObject(%r).Shape.Volume" % name)["result"]
+
+
+def box_of(s, name):
+    """An object's box in document coordinates, measured by a script."""
+    code = "b = doc.getObject(%r).Shape.optimalBoundingBox(); result = [b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax]"
+    return s.call("script", code=code % name)["result"]
+
+
+def sketch(s, plane, *add, context=None):
+    """A sketch on `plane` with the elements `add` (sketch_edit's "add"); its name."""
+    name = s.call("new_sketch", plane=plane, context=context)["created"]
+    s.call("sketch_edit", obj=name, add=list(add))
+    return name
+
+
+def free_plane(s, base, offset=0.0):
+    """A construction plane outside any body, so that sketches on it are free."""
+    return {"obj": s.call("datum_plane", ref={"base": base}, offset=offset)["created"]}
+
+
+def body_plane(s, base, offset=0.0):
+    """A construction plane in the plate's body."""
+    return {"obj": s.call("datum_plane", ref={"base": base}, offset=offset, context="Pocket")["created"]}
+
+
+def rect(x0, y0, x1, y1):
+    return {"type": "rectangle", "corner": [x0, y0], "opposite": [x1, y1]}
+
+
+def test_revolve(s):
+    pi = 3.141592653589793
+    # In the body: a 30 x 10 rectangle on XZ, from the Z axis out, turned all round Z: a disc
+    # joined to the plate (sketch x is X, sketch y is Z on the XZ plane).
+    sk = sketch(s, {"base": "XZ"}, rect(0, 0, 30, 10), context="Pocket")
+    r = s.call("revolve", obj=sk, axis={"base": "Z"})
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "PartDesign::Revolution" and r["created"] in t["by_name"]["Body"]["children"]
+    drawn, bbox = s.drawn()
+    assert drawn == [r["created"]] and close(bbox, [-30, -30, 0, 80, 50, 10]), (drawn, bbox)
+    assert not s.tree()["by_name"][sk]["visible"], "the sketch is hidden under the revolve"
+    s.call("undo")
+    assert sorted(s.drawn()[0]) == sorted(["Pocket", sk]), "one step: undo takes it away, the sketch shows again"
+    # A quarter turn cut away (a Groove): a ring 10..20 out, 2..6 up, over 90 degrees.
+    sk2 = sketch(s, {"base": "XZ"}, rect(10, 2, 20, 6), context="Pocket")
+    before = volume(s, "Pocket")
+    r = s.call("revolve", obj=sk2, axis={"base": "Z"}, angle=90.0, cut=True)
+    assert s.tree()["by_name"][r["created"]]["type"] == "PartDesign::Groove"
+    cut = before - volume(s, r["created"])
+    assert abs(cut - pi * (20 ** 2 - 10 ** 2) * 4 / 4) < 1e-3, cut
+    s.undo_all()
+    # A free sketch: a Part Revolution. A ring about Z, then a cylinder about the sketch's own
+    # line on the Z axis (the edge the window picks).
+    plane = free_plane(s, "XZ")
+    sk = sketch(s, plane, rect(100, 0, 110, 10))
+    r = s.call("revolve", obj=sk, axis={"base": "Z"})
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "Part::Revolution" and r["created"] in t["roots"], t["by_name"][r["created"]]
+    assert abs(volume(s, r["created"]) - pi * (110 ** 2 - 100 ** 2) * 10) < 1e-2
+    assert not t["by_name"][sk]["visible"]
+    s.call("undo")
+    sk = sketch(s, plane, rect(0, 0, 10, 10))
+    edge = next(e for e in s.call("edges", obj=sk)["edges"]
+                if all(abs(p[0]) < 1e-6 for p in e["points"]))
+    r = s.call("revolve", obj=sk, axis={"obj": sk, "sub": "Edge%d" % edge["i"]}, angle=-180.0)
+    assert abs(volume(s, r["created"]) - pi * 100 * 10 / 2) < 1e-2
+    s.undo_all()
+    # Refused: no angle, an open curve, a cut outside a body, no axis.
+    plane = free_plane(s, "XZ")
+    open_sk = sketch(s, plane, {"type": "line", "start": [0, 0], "end": [5, 5]})
+    assert "open curve" in s.fails("revolve", obj=open_sk, axis={"base": "Z"})
+    s.call("undo")
+    closed = sketch(s, plane, rect(0, 0, 10, 10))
+    assert "angle" in s.fails("revolve", obj=closed, axis={"base": "Z"}, angle=0.0)
+    assert "no body" in s.fails("revolve", obj=closed, axis={"base": "Z"}, cut=True)
+    assert "axis" in s.fails("revolve", obj=closed, axis={})
+    s.undo_all()
+    print("revolve: in a body (all round, a quarter groove), free (about Z, about its own line), refusals")
+
+
+def test_loft(s):
+    # In the body: a 20 x 20 square on the plate's top (z = 6) to a circle 14 mm higher.
+    low = sketch(s, body_plane(s, "XY", 6.0), rect(30, 15, 50, 35))
+    high = sketch(s, body_plane(s, "XY", 20.0), {"type": "circle", "center": [40, 25], "radius": 5})
+    r = s.call("loft", sections=[{"obj": low}, {"obj": high}])
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "PartDesign::AdditiveLoft"
+    drawn, bbox = s.drawn()
+    assert drawn == [r["created"]] and close(bbox, [0, 0, 0, 80, 50, 20]), (drawn, bbox)
+    assert not t["by_name"][low]["visible"] and not t["by_name"][high]["visible"]
+    smooth = volume(s, r["created"])
+    s.call("undo")
+    r = s.call("loft", sections=[{"obj": low}, {"obj": high}], ruled=True)
+    props = {p["name"]: p.get("value") for p in s.call("props", obj=r["created"])["props"]}
+    assert props["Ruled"] is True, props.get("Ruled")
+    s.undo_all()
+    # Free sketches: a Part Loft through three, in order.
+    a = sketch(s, free_plane(s, "XY", 100.0), rect(0, 0, 10, 10))
+    b = sketch(s, free_plane(s, "XY", 110.0), {"type": "circle", "center": [5, 5], "radius": 3})
+    c = sketch(s, free_plane(s, "XY", 120.0), rect(2, 2, 8, 8))
+    r = s.call("loft", sections=[{"obj": a}, {"obj": b}, {"obj": c}])
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "Part::Loft" and r["created"] in t["roots"]
+    _, bbox = s.drawn()
+    assert abs(bbox[2] - 0.0) < 1e-6 and abs(bbox[5] - 120.0) < 1e-6, bbox
+    assert volume(s, r["created"]) > 0
+    # Refused: one section; sections in a body and outside.
+    assert "two or more" in s.fails("loft", sections=[{"obj": a}])
+    inside = sketch(s, body_plane(s, "XY", 30.0), rect(0, 0, 5, 5))
+    assert "different bodies" in s.fails("loft", sections=[{"obj": a}, {"obj": inside}])
+    s.undo_all()
+    print("loft: in a body (smooth %.0f mm^3, ruled), free through three, refusals" % smooth)
+
+
+def test_sweep(s):
+    pi = 3.141592653589793
+    # Free: a circle (radius 2) on XY along a line up the Z axis, drawn on XZ: a rod.
+    profile = sketch(s, free_plane(s, "XY"), {"type": "circle", "center": [0, 0], "radius": 2})
+    path = sketch(s, free_plane(s, "XZ"), {"type": "line", "start": [0, 0], "end": [0, 30]})
+    r = s.call("sweep", obj=profile, path={"obj": path})
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "Part::Sweep" and r["created"] in t["roots"]
+    assert abs(volume(s, r["created"]) - pi * 4 * 30) < 1e-2, volume(s, r["created"])
+    assert not t["by_name"][profile]["visible"] and not t["by_name"][path]["visible"]
+    s.call("undo")
+    assert "is not a sketch" in s.fails("sweep", obj=profile, path={"obj": "Pocket"})
+    s.undo_all()
+    # In the body: a circle on the plate's left side (x = 0) swept along its top front edge.
+    front = next(e for e in s.call("edges", obj="Pocket")["edges"]
+                 if len(e["points"]) == 2 and close(sorted(p[0] for p in e["points"]), [0, 80])
+                 and all(abs(p[1]) < 1e-6 and abs(p[2] - 6) < 1e-6 for p in e["points"]))
+    ring = sketch(s, body_plane(s, "YZ"), {"type": "circle", "center": [0, 6], "radius": 1})
+    r = s.call("sweep", obj=ring, path={"obj": "Pocket", "subs": ["Edge%d" % front["i"]]})
+    assert s.tree()["by_name"][r["created"]]["type"] == "PartDesign::AdditivePipe"
+    drawn, bbox = s.drawn()
+    assert drawn == [r["created"]] and close(bbox, [0, -1, 0, 80, 50, 7]), (drawn, bbox)
+    s.undo_all()
+    print("sweep: a free circle along a sketch line, a circle in the body along the plate's edge")
+
+
+def test_primitives(s):
+    pi = 3.141592653589793
+    # A box of its own at the origin.
+    r = s.call("primitive", kind="box", length=20, width=10, height=5)
+    t = s.tree()
+    assert t["by_name"][r["created"]]["type"] == "Part::Box" and r["created"] in t["roots"]
+    _, bbox = s.drawn()
+    assert close(bbox, [0, 0, 0, 80, 50, 6]) and abs(volume(s, r["created"]) - 1000) < 1e-6
+    s.call("undo")
+    # A cylinder of its own stood in the middle of the plate's top face, attached to it.
+    r = s.call("primitive", kind="cylinder", radius=5, height=10, plane={"obj": "Pocket", "sub": "Face5"})
+    drawn, bbox = s.drawn()
+    assert sorted(drawn) == sorted(["Pocket", r["created"]]) and abs(bbox[5] - 16) < 1e-6, (drawn, bbox)
+    props = {p["name"]: p.get("value") for p in s.call("props", obj=r["created"])["props"]}
+    assert props["MapMode"] == "FlatFace", props.get("MapMode")
+    box = box_of(s, r["created"])
+    assert close(box, [35, 20, 6, 45, 30, 16]), box
+    s.call("undo")
+    # Joined to the body on the top face: a 10 x 10 x 4 box over the middle.
+    r = s.call("primitive", kind="box", length=10, width=10, height=4, plane={"obj": "Pocket", "sub": "Face5"}, mode="join")
+    assert s.tree()["by_name"][r["created"]]["type"] == "PartDesign::AdditiveBox"
+    drawn, bbox = s.drawn()
+    assert drawn == [r["created"]] and abs(bbox[5] - 10) < 1e-6, (drawn, bbox)
+    s.call("undo")
+    # Cut 3 mm into the top: a cylinder of radius 10 round the hole (radius 8) takes a ring.
+    before = volume(s, "Pocket")
+    r = s.call("primitive", kind="cylinder", radius=10, height=3, plane={"obj": "Pocket", "sub": "Face5"}, mode="cut")
+    assert s.tree()["by_name"][r["created"]]["type"] == "PartDesign::SubtractiveCylinder"
+    cut = before - volume(s, r["created"])
+    assert abs(cut - pi * (10 ** 2 - 8 ** 2) * 3) < 1e-3, cut
+    assert abs(s.drawn()[1][5] - 6) < 1e-6
+    s.call("undo")
+    # A sphere joined at the origin, in the selection's body: it rounds the plate's corner out.
+    r = s.call("primitive", kind="sphere", radius=5, plane={"base": "XY"}, mode="join", context="Pocket")
+    assert r["created"] in s.tree()["by_name"]["Body"]["children"]
+    assert close(s.drawn()[1], [-5, -5, -5, 80, 50, 6]), s.drawn()[1]
+    s.call("undo")
+    # A torus of its own on XZ: its ring stands upright, about the Y axis.
+    r = s.call("primitive", kind="torus", radius=20, radius2=3, plane={"base": "XZ"})
+    box = box_of(s, r["created"])
+    assert close(box, [-23, -3, -23, 23, 3, 23], 1e-2), box
+    assert abs(volume(s, r["created"]) - 2 * pi ** 2 * 20 * 9) < 1e-2
+    s.call("undo")
+    # Refused: a tube wider than its ring, a size of zero, a cut with no body.
+    assert "tube" in s.fails("primitive", kind="torus", radius=3, radius2=5)
+    assert "above zero" in s.fails("primitive", kind="box", length=0)
+    assert "no body" in s.fails("primitive", kind="box", plane=free_plane(s, "XY", 50.0), mode="cut")
+    assert "no primitive" in s.fails("primitive", kind="cone")
+    s.undo_all()
+    print("primitives: box at the origin, cylinder on a face, box joined, cylinder cut, sphere, torus, refusals")
+
+
 def main(args):
     path = args[0] if args else PLATE
     s = Session(path)
-    for test in (test_plane, test_extrude, test_fillet, test_mirror, test_patterns, test_copy_delete):
+    for test in (test_plane, test_extrude, test_fillet, test_mirror, test_patterns, test_copy_delete,
+                 test_revolve, test_loft, test_sweep, test_primitives):
         test(s)
         assert s.tree()["undo"] == s.base_undo
     s.cl.close()

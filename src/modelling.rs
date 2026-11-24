@@ -1,5 +1,5 @@
-//! Modelling commands: construction planes, extrude, fillet and chamfer, mirror, patterns and
-//! copies. Each one shows a small dialog over the view; its fields are filled from the
+//! Modelling commands: construction planes, extrude, revolve, loft, sweep, primitives (box,
+//! cylinder, sphere, torus), fillet and chamfer, mirror, patterns and copies. Each one shows a small dialog over the view; its fields are filled from the
 //! selection when it starts and from clicks in the view or the tree while it is open, and OK
 //! sends one request to the worker (see `Modelling` in `worker/vibecad_worker.py`). The marking
 //! menu (Alt held over the view) offers the commands that fit what is picked on a wheel.
@@ -14,6 +14,13 @@ pub enum Op {
     Sketch,
     Plane,
     Extrude,
+    Revolve,
+    Loft,
+    Sweep,
+    Box,
+    Cylinder,
+    Sphere,
+    Torus,
     Fillet,
     Chamfer,
     Mirror,
@@ -28,6 +35,13 @@ impl Op {
             Op::Sketch => "Create sketch",
             Op::Plane => "Construction plane",
             Op::Extrude => "Extrude",
+            Op::Revolve => "Revolve",
+            Op::Loft => "Loft",
+            Op::Sweep => "Sweep",
+            Op::Box => "Box",
+            Op::Cylinder => "Cylinder",
+            Op::Sphere => "Sphere",
+            Op::Torus => "Torus",
             Op::Fillet => "Fillet",
             Op::Chamfer => "Chamfer",
             Op::Mirror => "Mirror",
@@ -53,6 +67,13 @@ impl Op {
             Op::Sketch => "Start a sketch: click a flat face or a plane, or choose XY, XZ or YZ; then draw in it",
             Op::Plane => "A plane on a flat face, another plane or an origin plane, moved along its normal and tilted",
             Op::Extrude => "Pull a flat face out or push it in to cut: drag the arrow, or type the distance; or extrude a sketch",
+            Op::Revolve => "Turn a sketch or a flat face about an axis: X, Y, Z, an edge, or a line of a sketch",
+            Op::Loft => "A solid through two or more sketches, in the order you click them",
+            Op::Sweep => "Sweep a sketch or a flat face along a path: a sketch, or edges of a part",
+            Op::Box => "A box: on a flat face (in its middle) or a plane, else at the origin",
+            Op::Cylinder => "A cylinder: on a flat face (in its middle) or a plane, else at the origin",
+            Op::Sphere => "A sphere: its centre in the middle of a flat face, on a plane, else at the origin",
+            Op::Torus => "A torus: lying on a flat face (in its middle) or a plane, else at the origin",
             Op::Fillet => "Round edges: click them in the view (a face stands for all its edges), drag the arrow for the radius",
             Op::Chamfer => "Bevel edges: click them in the view (a face stands for all its edges), drag the arrow for the size",
             Op::Mirror => "Mirror a part across a plane: a new solid, or joined into its body",
@@ -72,15 +93,37 @@ impl Op {
         matches!(self, Op::Mirror | Op::Circular | Op::Linear | Op::Copy)
     }
 
+    /// The primitives: the worker's `primitive` kind, and the sizes it takes with their names
+    /// in the dialog.
+    fn primitive(self) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+        Some(match self {
+            Op::Box => ("box", &[("length", "Length"), ("width", "Width"), ("height", "Height")]),
+            Op::Cylinder => ("cylinder", &[("radius", "Radius"), ("height", "Height")]),
+            Op::Sphere => ("sphere", &[("radius", "Radius")]),
+            Op::Torus => ("torus", &[("radius", "Radius"), ("radius2", "Tube radius")]),
+            _ => return None,
+        })
+    }
+
     /// What its reference field takes, if it has one.
     fn reference(self) -> Option<RefKind> {
         match self {
-            Op::Sketch | Op::Plane | Op::Mirror => Some(RefKind::Plane),
-            Op::Extrude => Some(RefKind::Profile),
+            Op::Sketch | Op::Plane | Op::Mirror | Op::Box | Op::Cylinder | Op::Sphere | Op::Torus => Some(RefKind::Plane),
+            Op::Extrude | Op::Revolve | Op::Sweep => Some(RefKind::Profile),
+            Op::Loft => Some(RefKind::Sections),
             Op::Fillet | Op::Chamfer => Some(RefKind::Edges),
             Op::Circular => Some(RefKind::Axis),
             Op::Linear => Some(RefKind::Direction),
             Op::Copy => None,
+        }
+    }
+
+    /// What its second field takes, after the reference: a revolve's axis, a sweep's path.
+    fn second(self) -> Option<RefKind> {
+        match self {
+            Op::Revolve => Some(RefKind::Axis),
+            Op::Sweep => Some(RefKind::Path),
+            _ => None,
         }
     }
 }
@@ -89,8 +132,12 @@ impl Op {
 enum RefKind {
     /// A flat face, a construction plane, or an origin plane.
     Plane,
-    /// A flat face, or a sketch.
+    /// A sketch (a click on one of its lines picks it), or a flat face.
     Profile,
+    /// Sketches (or flat faces) in order; a second click takes one out.
+    Sections,
+    /// A sketch, or edges of one object.
+    Path,
     /// Edges of one object; a face stands for all its edges.
     Edges,
     /// An origin axis, or a round face (its axis).
@@ -104,16 +151,23 @@ impl RefKind {
         match self {
             RefKind::Plane => &["XY", "XZ", "YZ"],
             RefKind::Axis | RefKind::Direction => &["X", "Y", "Z"],
-            RefKind::Profile | RefKind::Edges => &[],
+            RefKind::Profile | RefKind::Edges | RefKind::Sections | RefKind::Path => &[],
         }
+    }
+
+    /// Whether the field keeps a list (in `Command::edges`) rather than one pick.
+    fn is_list(self) -> bool {
+        matches!(self, RefKind::Edges | RefKind::Sections | RefKind::Path)
     }
 
     fn prompt(self) -> &'static str {
         match self {
             RefKind::Plane => "click a flat face or a plane",
-            RefKind::Profile => "click a flat face, or a sketch in the tree",
+            RefKind::Profile => "click a sketch or a flat face",
+            RefKind::Sections => "click sketches in order",
+            RefKind::Path => "click a sketch, or edges",
             RefKind::Edges => "click edges",
-            RefKind::Axis => "click a round face",
+            RefKind::Axis => "click an edge, a sketch line or a round face",
             RefKind::Direction => "click a flat face",
         }
     }
@@ -122,6 +176,8 @@ impl RefKind {
         match self {
             RefKind::Plane => "Plane",
             RefKind::Profile => "Profile",
+            RefKind::Sections => "Sections",
+            RefKind::Path => "Path",
             RefKind::Edges => "Edges",
             RefKind::Axis => "Axis",
             RefKind::Direction => "Direction",
@@ -139,6 +195,16 @@ pub struct Pick {
     pub text: String,
     /// The object itself can be a reference: a construction plane, or a sketch to extrude.
     pub whole: bool,
+    /// The object is a sketch: a click on one of its lines may stand for all of it.
+    pub sketch: bool,
+}
+
+impl Pick {
+    /// The whole object picked, without the element: a sketch for a click on its line.
+    fn object(&self) -> Pick {
+        let text = self.text.split('.').next().unwrap_or(&self.text).to_string();
+        Pick { obj: self.obj.clone(), sub: None, text, whole: self.whole, sketch: self.sketch }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -154,6 +220,16 @@ pub enum Ref {
 enum Slot {
     Target,
     Reference,
+    /// The revolve's axis, the sweep's path.
+    Second,
+}
+
+/// What a primitive makes: a solid of its own, or a feature added to or cut from a body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    New,
+    Join,
+    Cut,
 }
 
 pub enum Outcome {
@@ -166,8 +242,11 @@ pub struct Command {
     pub op: Op,
     target: Option<Pick>,
     reference: Ref,
-    /// Fillet and chamfer: the edges (or faces) picked, all of one object.
+    /// The list a field keeps: a fillet's or chamfer's edges (or faces), all of one object; a
+    /// loft's sections in order; a sweep's path (a sketch, or edges of one object).
     edges: Vec<Pick>,
+    /// A revolve's axis.
+    axis: Ref,
     active: Slot,
     /// Extrude distance, or the fillet radius / chamfer size.
     distance: f64,
@@ -182,6 +261,16 @@ pub struct Command {
     spacing: f64,
     shift: [f64; 3],
     linked: bool,
+    /// Revolve, loft and sweep: cut the material away (a Groove, a subtractive loft or pipe).
+    cut: bool,
+    /// Loft: straight between the sections; back from the last to the first.
+    ruled: bool,
+    closed: bool,
+    /// Sweep: keep the profile's turn along a curve in space.
+    frenet: bool,
+    /// A primitive's sizes, as `Op::primitive` names them, and what it makes.
+    dims: [f64; 3],
+    mode: Mode,
 }
 
 impl Command {
@@ -192,6 +281,7 @@ impl Command {
             op,
             target: None,
             edges: Vec::new(),
+            axis: Ref::None,
             // The usual first guesses: a plane on XY, mirror across YZ, turn about Z, step along X.
             reference: match op {
                 Op::Plane => Ref::Base("XY"),
@@ -211,13 +301,37 @@ impl Command {
             spacing: size.map_or(20.0, |s| (s[0] as f64 * 1.2).max(1.0)),
             shift: [size.map_or(20.0, |s| (s[0] as f64 * 1.2).max(1.0)), 0.0, 0.0],
             linked: false,
+            cut: false,
+            ruled: false,
+            closed: false,
+            frenet: false,
+            dims: match op {
+                Op::Cylinder => [10.0, 20.0, 0.0],
+                Op::Sphere => [10.0, 0.0, 0.0],
+                Op::Torus => [20.0, 5.0, 0.0],
+                _ => [20.0, 20.0, 20.0],
+            },
+            mode: Mode::New,
         };
         if let Some(sel) = selection
             && (op.has_target() || sel.sub.is_some() || sel.whole)
         {
             c.take(sel);
         }
+        // A primitive started on a face of a part joins that part, as in the big CAD tools.
+        if op.primitive().is_some() && matches!(&c.reference, Ref::Picked(p) if p.sub.as_deref().is_some_and(|s| s.starts_with("Face"))) {
+            c.mode = Mode::Join;
+        }
         c
+    }
+
+    /// What the field being filled takes.
+    fn active_kind(&self) -> Option<RefKind> {
+        match self.active {
+            Slot::Target => None,
+            Slot::Reference => self.op.reference(),
+            Slot::Second => self.op.second(),
+        }
     }
 
     /// A sketch whose plane is chosen starts at once, as in Fusion: no OK needed.
@@ -232,7 +346,12 @@ impl Command {
 
     /// Whether a click near an edge picks the edge (else the face under it) for this command.
     pub fn wants_edges(&self) -> bool {
-        self.active == Slot::Reference && matches!(self.op.reference(), Some(RefKind::Edges | RefKind::Axis | RefKind::Direction))
+        matches!(self.active_kind(), Some(RefKind::Edges | RefKind::Axis | RefKind::Direction | RefKind::Path))
+    }
+
+    /// Whether a click on a line of a sketch shown in the view picks it (before the faces).
+    pub fn wants_sketches(&self) -> bool {
+        matches!(self.active_kind(), Some(RefKind::Profile | RefKind::Sections | RefKind::Axis | RefKind::Path))
     }
 
     /// The object or plane the command highlights, beside the selection.
@@ -249,30 +368,69 @@ impl Command {
             Slot::Target => {
                 // A face picked for the part means the part; it may also be the reference.
                 let text = p.text.split('.').next().unwrap_or(&p.text).to_string();
-                self.target = Some(Pick { obj: p.obj, sub: None, text, whole: false });
+                self.target = Some(Pick { obj: p.obj, sub: None, text, whole: false, sketch: false });
                 if self.op.reference().is_some() {
                     self.active = Slot::Reference;
                 }
             }
-            Slot::Reference => {
-                let Some(kind) = self.op.reference() else { return };
-                if kind == RefKind::Edges {
-                    self.toggle_edge(p);
-                    return;
-                }
+            Slot::Reference | Slot::Second => {
+                let slot = self.active;
+                let Some(kind) = self.active_kind() else { return };
                 let face = p.sub.as_deref().is_some_and(|s| s.starts_with("Face"));
                 let edge = p.sub.as_deref().is_some_and(|s| s.starts_with("Edge"));
-                let fits = match kind {
+                match kind {
+                    RefKind::Edges => self.toggle_edge(p),
+                    RefKind::Sections if p.sketch || face => {
+                        let p = if face { p } else { p.object() };
+                        match self.edges.iter().position(|e| e.obj == p.obj && e.sub == p.sub) {
+                            Some(i) => {
+                                self.edges.remove(i);
+                            }
+                            None => self.edges.push(p),
+                        }
+                    }
+                    // A sketch is the whole path; edges of a part gather, as a fillet's do.
+                    RefKind::Path if p.sketch => self.edges = vec![p.object()],
+                    RefKind::Path if edge => {
+                        if self.edges.first().is_some_and(|e| e.sketch) {
+                            self.edges.clear();
+                        }
+                        self.toggle_edge(p);
+                    }
+                    RefKind::Sections | RefKind::Path => {}
                     // The worker says when a face is not flat.
-                    RefKind::Plane | RefKind::Profile => face || (p.sub.is_none() && p.whole),
-                    // A straight or circular edge is an axis too.
-                    RefKind::Axis | RefKind::Direction => face || edge,
-                    RefKind::Edges => false,
-                };
-                if fits {
-                    self.reference = Ref::Picked(p);
+                    RefKind::Plane if face || (p.sub.is_none() && p.whole) => self.reference = Ref::Picked(p),
+                    RefKind::Profile if face || p.sketch => {
+                        self.reference = Ref::Picked(if face { p } else { p.object() });
+                    }
+                    // A straight or circular edge is an axis too, a sketch's line among them.
+                    RefKind::Axis | RefKind::Direction if face || edge => {
+                        if slot == Slot::Second {
+                            self.axis = Ref::Picked(p);
+                        } else {
+                            self.reference = Ref::Picked(p);
+                        }
+                    }
+                    _ => {}
+                }
+                // The profile given, the axis or the path is next.
+                if slot == Slot::Reference && self.op.second().is_some() && matches!(self.reference, Ref::Picked(_)) && self.second_empty() {
+                    self.active = Slot::Second;
                 }
             }
+        }
+    }
+
+    /// The one pick a field keeps: the reference, or the revolve's axis.
+    fn single(&mut self, slot: Slot) -> &mut Ref {
+        if slot == Slot::Second { &mut self.axis } else { &mut self.reference }
+    }
+
+    fn second_empty(&self) -> bool {
+        match self.op.second() {
+            Some(RefKind::Path) => self.edges.is_empty(),
+            Some(_) => self.axis == Ref::None,
+            None => true,
         }
     }
 
@@ -292,8 +450,12 @@ impl Command {
         }
     }
 
-    /// The object and the edges ("Edge3") of a fillet or chamfer, for the view to draw.
+    /// The object and the edges ("Edge3") of a fillet or chamfer, or of a sweep's path, for
+    /// the view to draw.
     pub fn picked_edges(&self) -> Option<(&str, Vec<u32>)> {
+        if self.op.reference() == Some(RefKind::Sections) {
+            return None;
+        }
         let first = self.edges.first()?;
         let edges = self.edges.iter().filter_map(|e| e.sub.as_deref()?.strip_prefix("Edge")?.parse().ok()).collect();
         Some((&first.obj, edges))
@@ -321,11 +483,7 @@ impl Command {
         let target = || self.target.as_ref().map(|t| t.obj.clone()).ok_or_else(|| "pick the part first".to_string());
         let reference = || match &self.reference {
             Ref::None => Err(format!("choose the {}", self.op.reference().map_or("reference", |k| k.caption()).to_lowercase())),
-            Ref::Base(b) => Ok(json!({ "base": b })),
-            Ref::Picked(p) => Ok(match &p.sub {
-                Some(s) => json!({ "obj": p.obj, "sub": s }),
-                None => json!({ "obj": p.obj }),
-            }),
+            r => Ok(ref_json(r)),
         };
         let picked = || match &self.reference {
             Ref::Picked(p) => Ok(p.clone()),
@@ -337,6 +495,43 @@ impl Command {
             Op::Extrude => {
                 let p = picked()?;
                 ("extrude", json!({ "obj": p.obj, "sub": p.sub, "distance": self.distance, "symmetric": self.symmetric }))
+            }
+            Op::Revolve => {
+                let p = picked()?;
+                let axis = match &self.axis {
+                    Ref::None => return Err("choose the axis: X, Y or Z, or click an edge or a line of a sketch".into()),
+                    r => ref_json(r),
+                };
+                ("revolve", json!({ "obj": p.obj, "sub": p.sub, "axis": axis, "angle": self.sweep, "cut": self.cut }))
+            }
+            Op::Loft => {
+                if self.edges.len() < 2 {
+                    return Err("click two or more sketches, in order".into());
+                }
+                let sections: Vec<Value> = self.edges.iter().map(|e| ref_json(&Ref::Picked(e.clone()))).collect();
+                ("loft", json!({ "sections": sections, "ruled": self.ruled, "closed": self.closed, "cut": self.cut }))
+            }
+            Op::Sweep => {
+                let p = picked()?;
+                let path = match self.edges.as_slice() {
+                    [] => return Err("choose the path: click a sketch, or edges".into()),
+                    [one] if one.sketch => json!({ "obj": one.obj }),
+                    [first, ..] => json!({ "obj": first.obj, "subs": self.edges.iter().filter_map(|e| e.sub.as_deref()).collect::<Vec<_>>() }),
+                };
+                ("sweep", json!({ "obj": p.obj, "sub": p.sub, "path": path, "frenet": self.frenet, "cut": self.cut }))
+            }
+            Op::Box | Op::Cylinder | Op::Sphere | Op::Torus => {
+                let (kind, sizes) = self.op.primitive().unwrap_or(("box", &[]));
+                let mut args = json!({
+                    "kind": kind,
+                    "plane": if self.reference == Ref::None { Value::Null } else { ref_json(&self.reference) },
+                    "mode": match self.mode { Mode::New => "new", Mode::Join => "join", Mode::Cut => "cut" },
+                    "context": context,
+                });
+                for (i, (key, _)) in sizes.iter().enumerate() {
+                    args[*key] = json!(self.dims[i]);
+                }
+                ("primitive", args)
             }
             Op::Fillet | Op::Chamfer => {
                 let first = self.edges.first().ok_or_else(|| "click the edges to round".to_string())?;
@@ -366,29 +561,33 @@ impl Command {
                 }
                 ui.end_row();
             }
-            if let Some(kind) = self.op.reference() {
+            for (slot, kind) in [(Slot::Reference, self.op.reference()), (Slot::Second, self.op.second())] {
+                let Some(kind) = kind else { continue };
                 ui.label(kind.caption());
                 ui.horizontal(|ui| {
                     for &b in kind.bases() {
-                        if ui.selectable_label(self.reference == Ref::Base(b), b).clicked() {
-                            self.reference = Ref::Base(b);
-                            self.active = Slot::Reference;
+                        if ui.selectable_label(*self.single(slot) == Ref::Base(b), b).clicked() {
+                            *self.single(slot) = Ref::Base(b);
+                            self.active = slot;
                             if self.op == Op::Sketch {
                                 out = Outcome::Ok; // the plane is all a sketch needs
                             }
                         }
                     }
-                    let text = match (&self.reference, self.edges.as_slice()) {
-                        (_, [one]) => Some(one.text.clone()),
-                        (_, [first, ..]) => Some(format!("{}: {} edges", first.text.split('.').next().unwrap_or(""), self.edges.len())),
-                        (Ref::Picked(p), _) => Some(p.text.clone()),
+                    let name = |p: &Pick| p.text.split('.').next().unwrap_or("").to_string();
+                    let text = match (kind.is_list(), self.single(slot).clone(), self.edges.as_slice()) {
+                        (true, _, []) => None,
+                        (true, _, [one]) => Some(one.text.clone()),
+                        (true, _, all) if kind == RefKind::Sections => Some(all.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" → ")),
+                        (true, _, all) => Some(format!("{}: {} edges", name(&all[0]), all.len())),
+                        (false, Ref::Picked(p), _) => Some(p.text.clone()),
                         _ => None,
                     };
-                    let active = self.active == Slot::Reference && !matches!(self.reference, Ref::Base(_));
+                    let active = self.active == slot && !matches!(self.single(slot), Ref::Base(_));
                     if pick_field(ui, text, active, kind.prompt()).clicked() {
-                        self.active = Slot::Reference;
-                        if matches!(self.reference, Ref::Base(_)) {
-                            self.reference = Ref::None;
+                        self.active = slot;
+                        if matches!(self.single(slot), Ref::Base(_)) {
+                            *self.single(slot) = Ref::None;
                         }
                     }
                 });
@@ -404,6 +603,32 @@ impl Command {
                     number(ui, "Distance", &mut self.distance, " mm");
                     ui.label("");
                     ui.checkbox(&mut self.symmetric, "Both sides");
+                    ui.end_row();
+                }
+                Op::Revolve => {
+                    number(ui, "Angle", &mut self.sweep, "°");
+                    check(ui, &mut self.cut, "Cut away", "Take the turned profile out of the body: a Groove");
+                }
+                Op::Loft => {
+                    check(ui, &mut self.ruled, "Ruled", "Straight between the sections, not smooth through them");
+                    check(ui, &mut self.closed, "Closed", "Back from the last section to the first, as a ring");
+                    check(ui, &mut self.cut, "Cut away", "Take the loft out of the body");
+                }
+                Op::Sweep => {
+                    check(ui, &mut self.frenet, "Frenet", "Keep the profile's turn along a curve in space, as along a helix");
+                    check(ui, &mut self.cut, "Cut away", "Take the swept profile out of the body");
+                }
+                Op::Box | Op::Cylinder | Op::Sphere | Op::Torus => {
+                    let sizes = self.op.primitive().map_or(&[][..], |p| p.1);
+                    for (i, (_, label)) in sizes.iter().enumerate() {
+                        number(ui, label, &mut self.dims[i], " mm");
+                    }
+                    ui.label("Result");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.mode, Mode::New, "New solid").on_hover_text("A solid of its own, attached to the face or plane");
+                        ui.selectable_value(&mut self.mode, Mode::Join, "Join").on_hover_text("Added to the body of the face or plane");
+                        ui.selectable_value(&mut self.mode, Mode::Cut, "Cut").on_hover_text("Cut from the body, into the material behind the face or plane");
+                    });
                     ui.end_row();
                 }
                 Op::Fillet | Op::Chamfer => number(ui, self.op.amount_name(), &mut self.distance, " mm"),
@@ -449,6 +674,18 @@ impl Command {
     }
 }
 
+/// A reference as the worker takes it: {"base": "XY"}, {"obj", "sub"} or {"obj"}.
+fn ref_json(r: &Ref) -> Value {
+    match r {
+        Ref::None => Value::Null,
+        Ref::Base(b) => json!({ "base": b }),
+        Ref::Picked(p) => match &p.sub {
+            Some(s) => json!({ "obj": p.obj, "sub": s }),
+            None => json!({ "obj": p.obj }),
+        },
+    }
+}
+
 /// A field showing what was picked; lit while a click in the view fills it.
 fn pick_field(ui: &mut egui::Ui, text: Option<String>, active: bool, prompt: &str) -> egui::Response {
     let shown = match (&text, active) {
@@ -464,6 +701,12 @@ fn number(ui: &mut egui::Ui, label: &str, v: &mut f64, unit: &str) {
     ui.label(label);
     let speed = (v.abs() * 0.01).clamp(0.01, 10.0);
     ui.add(egui::DragValue::new(v).speed(speed).max_decimals(4).suffix(unit));
+    ui.end_row();
+}
+
+fn check(ui: &mut egui::Ui, v: &mut bool, label: &str, hint: &str) {
+    ui.label("");
+    ui.checkbox(v, label).on_hover_text(hint);
     ui.end_row();
 }
 
@@ -596,6 +839,54 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, op: Op, c: Color32) {
             p.line_segment([at(0.55, 0.7), at(0.55, 0.95)], thin);
             arrow((0.5, 0.6), (0.5, 0.02));
         }
+        Op::Revolve => {
+            // A profile beside a dashed axis, an arrow turning round the axis below it.
+            p.extend(egui::Shape::dashed_line(&[at(0.45, 0.0), at(0.45, 1.0)], thin, 3.0, 2.0));
+            poly(&[(0.55, 0.08), (0.85, 0.08), (0.85, 0.48), (0.55, 0.48)], true, s);
+            let ring = |t: f32| (0.45 + 0.47 * t.cos(), 0.78 + 0.16 * t.sin());
+            let pts: Vec<(f32, f32)> = (0..=24).map(|i| ring(PI * (0.35 + 1.5 * i as f32 / 24.0))).collect();
+            poly(&pts, false, s);
+            arrow(ring(PI * 1.75), ring(PI * 1.95));
+        }
+        Op::Loft => {
+            // A square below, a circle above, joined at the sides.
+            poly(&[(0.05, 0.85), (0.6, 0.85), (0.95, 0.7), (0.4, 0.7)], true, s);
+            let ring: Vec<Pos2> = (0..=24).map(|i| at(0.5 + 0.22 * (TAU * i as f32 / 24.0).cos(), 0.2 + 0.08 * (TAU * i as f32 / 24.0).sin())).collect();
+            p.add(egui::Shape::line(ring, s));
+            p.line_segment([at(0.05, 0.85), at(0.28, 0.2)], thin);
+            p.line_segment([at(0.95, 0.7), at(0.72, 0.2)], thin);
+        }
+        Op::Sweep => {
+            // A circle swept along a curve.
+            let path: Vec<Pos2> = (0..=16).map(|i| {
+                let t = i as f32 / 16.0;
+                at(0.1 + 0.8 * t, 0.85 - 0.7 * t * t)
+            }).collect();
+            p.add(egui::Shape::line(path, thin));
+            p.add(egui::Shape::ellipse_stroke(at(0.1, 0.85), vec2(r.width() * 0.07, r.height() * 0.13), s));
+            p.add(egui::Shape::ellipse_stroke(at(0.9, 0.15), vec2(r.width() * 0.13, r.height() * 0.07), s));
+        }
+        Op::Box => {
+            poly(&[(0.1, 0.35), (0.6, 0.35), (0.6, 0.9), (0.1, 0.9)], true, s);
+            poly(&[(0.1, 0.35), (0.4, 0.1), (0.9, 0.1), (0.6, 0.35)], false, s);
+            poly(&[(0.9, 0.1), (0.9, 0.65), (0.6, 0.9)], false, s);
+        }
+        Op::Cylinder => {
+            p.add(egui::Shape::ellipse_stroke(at(0.5, 0.2), vec2(r.width() * 0.35, r.height() * 0.12), s));
+            p.line_segment([at(0.15, 0.2), at(0.15, 0.8)], s);
+            p.line_segment([at(0.85, 0.2), at(0.85, 0.8)], s);
+            let bottom: Vec<Pos2> = (0..=16).map(|i| at(0.5 - 0.35 * (PI * i as f32 / 16.0).cos(), 0.8 + 0.12 * (PI * i as f32 / 16.0).sin())).collect();
+            p.add(egui::Shape::line(bottom, s));
+        }
+        Op::Sphere => {
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.42, s);
+            let equator: Vec<Pos2> = (0..=16).map(|i| at(0.5 - 0.42 * (PI * i as f32 / 16.0).cos(), 0.5 + 0.13 * (PI * i as f32 / 16.0).sin())).collect();
+            p.add(egui::Shape::line(equator, thin));
+        }
+        Op::Torus => {
+            p.add(egui::Shape::ellipse_stroke(at(0.5, 0.5), vec2(r.width() * 0.46, r.height() * 0.3), s));
+            p.add(egui::Shape::ellipse_stroke(at(0.5, 0.47), vec2(r.width() * 0.17, r.height() * 0.08), s));
+        }
         Op::Fillet | Op::Chamfer => {
             // A block's corner, rounded or cut.
             p.line_segment([at(0.1, 0.9), at(0.1, 0.1)], s);
@@ -664,7 +955,7 @@ mod tests {
     use super::*;
 
     fn face(obj: &str, n: u32) -> Pick {
-        Pick { obj: obj.into(), sub: Some(format!("Face{n}")), text: format!("{obj}.Face{n}"), whole: false }
+        Pick { obj: obj.into(), sub: Some(format!("Face{n}")), text: format!("{obj}.Face{n}"), whole: false, sketch: false }
     }
 
     #[test]
@@ -701,7 +992,7 @@ mod tests {
     fn a_plane_on_a_selected_face_uses_it_and_otherwise_starts_on_xy() {
         let c = Command::new(Op::Plane, Some(face("Pocket", 5)), None);
         assert_eq!(c.request(None).unwrap().1["ref"], json!({ "obj": "Pocket", "sub": "Face5" }));
-        let c = Command::new(Op::Plane, Some(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false }), None);
+        let c = Command::new(Op::Plane, Some(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false, sketch: false }), None);
         let (_, args) = c.request(Some("Body")).unwrap();
         assert_eq!(args["ref"], json!({ "base": "XY" }));
         assert_eq!(args["context"], "Body");
@@ -710,9 +1001,9 @@ mod tests {
     #[test]
     fn an_axis_needs_a_face_not_a_whole_object() {
         let mut c = Command::new(Op::Circular, None, None);
-        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false });
+        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false, sketch: false });
         assert_eq!(c.reference, Ref::Base("Z"));
-        c.take(Pick { obj: "Plane".into(), sub: None, text: "Plane".into(), whole: true });
+        c.take(Pick { obj: "Plane".into(), sub: None, text: "Plane".into(), whole: true, sketch: false });
         assert_eq!(c.reference, Ref::Base("Z"), "a whole object is no axis");
         c.take(face("Pocket", 7));
         assert_eq!(c.request(None).unwrap().1["axis"], json!({ "obj": "Pocket", "sub": "Face7" }));
@@ -720,7 +1011,7 @@ mod tests {
 
     #[test]
     fn a_fillet_collects_edges_of_one_object_and_toggles_them() {
-        let edge = |obj: &str, n: u32| Pick { obj: obj.into(), sub: Some(format!("Edge{n}")), text: format!("{obj}.Edge{n}"), whole: false };
+        let edge = |obj: &str, n: u32| Pick { obj: obj.into(), sub: Some(format!("Edge{n}")), text: format!("{obj}.Edge{n}"), whole: false, sketch: false };
         let mut c = Command::new(Op::Fillet, Some(edge("Pocket", 3)), None);
         c.take(edge("Pocket", 5));
         c.take(face("Pocket", 2));
@@ -735,16 +1026,16 @@ mod tests {
 
     #[test]
     fn an_edge_is_no_plane_or_profile_but_is_an_axis() {
-        let edge = Pick { obj: "Pocket".into(), sub: Some("Edge7".into()), text: "Pocket.Edge7".into(), whole: false };
+        let edge = Pick { obj: "Pocket".into(), sub: Some("Edge7".into()), text: "Pocket.Edge7".into(), whole: false, sketch: false };
         let mut c = Command::new(Op::Extrude, None, None);
         c.take(edge.clone());
         assert!(c.request(None).is_err() && !c.wants_edges());
         let mut c = Command::new(Op::Mirror, None, None);
-        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false });
+        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false, sketch: false });
         c.take(edge.clone());
         assert_eq!(c.request(None).unwrap().1["plane"], json!({ "base": "YZ" }));
         let mut c = Command::new(Op::Circular, None, None);
-        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false });
+        c.take(Pick { obj: "Body".into(), sub: None, text: "Body".into(), whole: false, sketch: false });
         assert!(c.wants_edges());
         c.take(edge);
         assert_eq!(c.request(None).unwrap().1["axis"], json!({ "obj": "Pocket", "sub": "Edge7" }));
@@ -752,7 +1043,7 @@ mod tests {
 
     #[test]
     fn a_corner_is_no_edge_to_round() {
-        let corner = Pick { obj: "Pocket".into(), sub: Some("Vertex2".into()), text: "Pocket.Vertex2".into(), whole: false };
+        let corner = Pick { obj: "Pocket".into(), sub: Some("Vertex2".into()), text: "Pocket.Vertex2".into(), whole: false, sketch: false };
         let c = Command::new(Op::Fillet, Some(corner), None);
         assert!(c.picked_edges().is_none() && c.request(None).is_err());
     }
@@ -777,5 +1068,79 @@ mod tests {
         assert_eq!(cmd, "copy");
         assert!((args["offset"][0].as_f64().unwrap() - 96.0).abs() < 1e-9);
         assert_eq!(args["linked"], false);
+    }
+
+    fn sketch_line(obj: &str, n: u32) -> Pick {
+        Pick { obj: obj.into(), sub: Some(format!("Edge{n}")), text: format!("{obj}.Edge{n}"), whole: true, sketch: true }
+    }
+
+    fn sketch(obj: &str) -> Pick {
+        Pick { obj: obj.into(), sub: None, text: obj.into(), whole: true, sketch: true }
+    }
+
+    #[test]
+    fn a_revolve_takes_the_sketch_then_its_axis() {
+        // A click on a line of the sketch gives the sketch; the axis field is next.
+        let mut c = Command::new(Op::Revolve, None, None);
+        assert!(c.wants_sketches() && !c.wants_edges());
+        c.take(sketch_line("Sketch", 2));
+        assert!(c.request(None).unwrap_err().contains("axis"));
+        assert!(c.wants_edges(), "the axis takes edges");
+        // A line of another sketch is the axis.
+        c.take(sketch_line("Axis", 1));
+        let (cmd, args) = c.request(None).unwrap();
+        assert_eq!(cmd, "revolve");
+        assert_eq!(args, json!({ "obj": "Sketch", "sub": null, "axis": { "obj": "Axis", "sub": "Edge1" }, "angle": 360.0, "cut": false }));
+        c.axis = Ref::Base("Z");
+        assert_eq!(c.request(None).unwrap().1["axis"], json!({ "base": "Z" }));
+        // A plane is no profile.
+        let mut c = Command::new(Op::Revolve, Some(Pick { obj: "Plane".into(), sub: None, text: "Plane".into(), whole: true, sketch: false }), None);
+        assert_eq!(c.reference, Ref::None);
+        c.take(face("Pocket", 5));
+        assert_eq!(c.request(None).unwrap_err(), "choose the axis: X, Y or Z, or click an edge or a line of a sketch");
+    }
+
+    #[test]
+    fn a_loft_keeps_its_sections_in_order_and_a_second_click_takes_one_out() {
+        let mut c = Command::new(Op::Loft, Some(sketch("Low")), None);
+        assert!(c.request(None).is_err());
+        c.take(sketch_line("High", 3));
+        c.take(sketch("Top"));
+        c.take(face("Pocket", 2)); // a plain edge of a part is no section; a face is
+        c.take(Pick { obj: "Pocket".into(), sub: Some("Edge1".into()), text: "Pocket.Edge1".into(), whole: false, sketch: false });
+        c.take(sketch("Top"));
+        let (cmd, args) = c.request(None).unwrap();
+        assert_eq!(cmd, "loft");
+        assert_eq!(args["sections"], json!([{ "obj": "Low" }, { "obj": "High" }, { "obj": "Pocket", "sub": "Face2" }]));
+        assert!(c.picked_edges().is_none());
+    }
+
+    #[test]
+    fn a_sweep_takes_a_sketch_or_edges_for_its_path() {
+        let mut c = Command::new(Op::Sweep, Some(sketch("Profile")), None);
+        c.take(sketch_line("Path", 4));
+        assert_eq!(c.request(None).unwrap().1["path"], json!({ "obj": "Path" }));
+        let edge = |n: u32| Pick { obj: "Pocket".into(), sub: Some(format!("Edge{n}")), text: format!("Pocket.Edge{n}"), whole: false, sketch: false };
+        c.take(edge(3));
+        c.take(edge(5));
+        assert_eq!(c.request(None).unwrap().1["path"], json!({ "obj": "Pocket", "subs": ["Edge3", "Edge5"] }));
+        assert_eq!(c.picked_edges(), Some(("Pocket", vec![3, 5])));
+        c.take(sketch("Path"));
+        assert_eq!(c.request(None).unwrap().1["path"], json!({ "obj": "Path" }));
+    }
+
+    #[test]
+    fn a_primitive_on_a_face_joins_and_otherwise_stands_at_the_origin() {
+        let c = Command::new(Op::Cylinder, Some(face("Pocket", 5)), None);
+        let (cmd, args) = c.request(Some("Pocket")).unwrap();
+        assert_eq!(cmd, "primitive");
+        assert_eq!(args, json!({ "kind": "cylinder", "plane": { "obj": "Pocket", "sub": "Face5" }, "mode": "join", "context": "Pocket", "radius": 10.0, "height": 20.0 }));
+        let c = Command::new(Op::Torus, None, None);
+        let args = c.request(None).unwrap().1;
+        assert_eq!((args["plane"].clone(), args["mode"].clone(), args["radius2"].clone()), (Value::Null, json!("new"), json!(5.0)));
+        assert!(c.wants_plane());
+        let c = Command::new(Op::Box, None, None);
+        let args = c.request(None).unwrap().1;
+        assert_eq!((args["length"].clone(), args["width"].clone(), args["height"].clone()), (json!(20.0), json!(20.0), json!(20.0)));
     }
 }

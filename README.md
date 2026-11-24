@@ -30,8 +30,9 @@ For you:
 - **Direct handles.** Hold Alt to push or pull a picked face by its arrow, or to open a wheel of
   what fits a picked edge (fillet, chamfer) and type the size; drag a fillet's radius and see
   the round follow. What an extrude would add shows in blue, what it would cut in red.
-- **Native FreeCAD objects.** Sketch, plane, extrude, fillet, chamfer, mirror, patterns and
-  copies are made as the Pads, Pockets and PartDesign features FreeCAD knows.
+- **Native FreeCAD objects.** Sketch, plane, extrude, revolve, loft, sweep, box, cylinder,
+  sphere, torus, fillet, chamfer, mirror, patterns and copies are made as the Pads, Pockets,
+  Revolutions, Lofts, Pipes, primitives and other features FreeCAD knows.
 - **Checks that point at the mistake.** The validators list thin walls, slits, steps and other
   places too small to be meant, show each in the view, and name the feature and the sketch to
   mend.
@@ -48,7 +49,8 @@ For your agent:
 - **An MCP server built in.** `vibecad --mcp` connects Claude Code, or any other MCP client, to
   the document open in the window: the agent edits what you see, and you see what it edits.
 - **Tools to model with.** Read the tree, the properties and the sketches; draw and constrain
-  sketches, extrude them, set properties and expressions; undo, redo, save.
+  sketches, extrude, revolve, loft and sweep them, make boxes, cylinders, spheres and tori, set
+  properties and expressions; undo, redo, save.
 - **Tools to check its own work.** Every edit leaves a state. `diff` gives the exact solids
   added and removed between two states, `slice` cuts the bodies like an MRI and returns
   pictures, `validate` finds the places too small to be meant, and a dry run tries an edit
@@ -166,7 +168,11 @@ opens the document as before.
 | --- | --- | --- |
 | Sketch | a flat face, a construction plane or XY/XZ/YZ (picking it starts the sketch) | `Sketcher::SketchObject` attached to it, open in sketch mode |
 | Plane | a flat face, a construction plane or XY/XZ/YZ; offset, angle | `PartDesign::Plane` attached to it |
-| Extrude | a flat face (or a sketch from the tree); distance (drag the arrow), both sides | `Pad` (positive) or `Pocket` (negative) |
+| Extrude | a flat face, or a sketch (in the tree, or a click on its line); distance (drag the arrow), both sides | `Pad` (positive) or `Pocket` (negative) |
+| Revolve | a sketch or a flat face, then the axis: X/Y/Z, an edge, a line of a sketch, a round face; angle, cut away | `PartDesign::Revolution` or `Groove`; `Part::Revolution` for a sketch outside a body |
+| Sweep | a sketch or a flat face, then the path: a sketch, or edges of one part; Frenet, cut away | `PartDesign::AdditivePipe` or `SubtractivePipe`; `Part::Sweep` outside a body |
+| Loft | two or more sketches (or flat faces), in the order clicked; ruled, closed, cut away | `PartDesign::AdditiveLoft` or `SubtractiveLoft`; `Part::Loft` outside a body |
+| Box, Cylinder, Sphere, Torus | a flat face (stood in its middle), a plane or XY/XZ/YZ, or nothing (the origin); sizes; new solid, join or cut | `Part::Box` ... attached to the face or plane, or `PartDesign::AdditiveBox` ... / `SubtractiveBox` ... in the body |
 | Fillet, Chamfer | edges of one part (a face stands for all its edges); radius or size (drag the arrow) | `PartDesign::Fillet` / `Chamfer` |
 | Mirror | a part, a plane; new solid or join | `Part::Mirroring`, or `PartDesign::Mirrored` of the whole body |
 | Circular | a part, X/Y/Z or a round face (its axis); count, angle | `PartDesign::PolarPattern` of the whole body |
@@ -181,6 +187,26 @@ opens the document as before.
   numbers stay the same. A link shows another part, so it is mirrored and copied, not changed.
 - A step whose result fails to compute, or leaves no solid, is undone at once and its error is
   shown; nothing half-made stays in the document.
+- Revolve, sweep and loft follow the sketch, as Extrude does: a sketch in a PartDesign body gets
+  the body's feature (a Revolution, a Pipe, a Loft, or with "Cut away" a Groove or a subtractive
+  one, which needs a solid in the body to cut); a sketch outside any body gets the Part
+  workbench's object, a solid of its own (cut away is refused there). A flat face as the profile
+  goes through its part's body. The sections of a loft are all in one body or all outside. A
+  sketch's profiles must be closed, as for Extrude. These stay native and parametric: changing
+  the sketch or the angle in the property panel changes the solid.
+- While Revolve, Sweep or Loft waits for a sketch, an axis or a path, a click on a line of a
+  sketch shown in the view picks it (it lights up under the pointer, and wins over the face
+  behind it): the sketch for a profile, a section or a path, the line itself for an axis. A
+  sketch in the tree works too. The profile picked, the axis or path field is next.
+- Primitives: started on a face of a part they join it (PartDesign additive primitive in its
+  body); otherwise they start as a new solid, a `Part` primitive. New solid is attached to the
+  face or plane, so it follows when that moves; Join and Cut make the PartDesign feature in the
+  body of the face or plane, or on an origin plane in the selection's body (else the only body,
+  else a new one), and a cut points into the material behind the plane. On a face a box stands
+  by the middle of its bottom, a cylinder by its base's centre, a sphere and a torus by their
+  centre, at the face's centre of mass; on a plane or at the origin they stand at its origin,
+  a box by its corner, as FreeCAD puts them. FreeCAD's primitives keep their sizes as
+  properties.
 - Construction planes are drawn as translucent orange squares over the model, centred where
   the model's centre falls on them, and can be clicked. A placement (a plane's
   `AttachmentOffset`, an object's `Placement`) shows as six numbers: x, y, z, yaw, pitch, roll.
@@ -306,7 +332,8 @@ feature on the way could not be checked whole.
   closes after that one connection, and the directory is removed once FreeCAD has read the script. Every message is a JSON header plus an optional binary payload, both
   length-prefixed (see the script's docstring). Commands: `open`, `new`, `tree`, `props`,
   `set_prop`, `set_props`, `script`, `sketch`, `new_sketch`, `sketch_edit`, `set_visible`, `set_tip`, `undo`, `redo`, `scene`, `save_as`, `export`, the modelling
-  ones (`datum_plane`, `extrude`, `fillet`, `mirror`, `pattern`, `copy`, `delete`), `edges`,
+  ones (`datum_plane`, `extrude`, `revolve`, `loft`, `sweep`, `primitive`, `fillet`, `mirror`,
+  `pattern`, `copy`, `delete`), `edges`,
   `face` and `fillet_preview` for picking edges and drawing handles and previews, and the agent's (`snapshot`, `timeline`,
   `slice`, `diff`), `validate`, `add_scan` and `scan_mask`. Requests go out as
   they are made; replies come back in order, a scene's stream frames before its reply, except
@@ -454,7 +481,7 @@ removed when the window closes. So the agent edits and sees the same document as
 the screen, with one FreeCAD.
 
 Tools: `get_status`, `get_tree`, `get_properties`, `get_sketch`, `new_sketch`, `sketch_edit`,
-`extrude`, `set_property`, `set_properties`, `run_script`, `undo`, `redo`, `save`,
+`extrude`, `revolve`, `loft`, `sweep`, `primitive`, `set_property`, `set_properties`, `run_script`, `undo`, `redo`, `save`,
 `open_document` (refused while there are unsaved edits), and for checking what an edit did:
 
 - **Properties.** `get_properties` leaves out what reads as noise (shapes, materials, the raw
@@ -487,9 +514,15 @@ Tools: `get_status`, `get_tree`, `get_properties`, `get_sketch`, `new_sketch`, `
   constraints, degrees of freedom, closed profiles) and a picture of it, profiles filled.
   `extrude` extrudes a sketch's closed profiles (a Pad, or a Pocket for a negative distance) or
   pushes or pulls a flat face. A sketch with open curves is refused until they are closed,
-  construction or gone.
+  construction or gone. `revolve` turns a sketch (or a flat face) about `{base: "Z"}`, an edge
+  of a part or a line of a sketch (`{object, edge}`), in a body also a sketch's `V_Axis`,
+  `H_Axis` or construction line `Axis0`, by `angle` (default 360); `loft` goes through
+  `sections` in order (`ruled`, `closed`); `sweep` takes a `path` (a sketch, or a part's
+  `edges`) and `frenet`; each takes `cut`, and makes the same objects as the window's commands.
+  `primitive` makes a box, cylinder, sphere or torus with its sizes on a `plane` (an origin
+  plane, a flat face or a construction plane; none is the origin), `mode` new, join or cut.
 - **`run_script`**: Python source run inside the window's FreeCAD, for what no other tool makes
-  (a surface through computed points, lofts and sweeps, shapes built in a loop) or measures. It
+  (a surface through computed points, shapes built in a loop) or measures. It
   is one undo step and one state, and takes `dry_run` like `set_properties`. The script sees
   `doc`, `FreeCAD` (also `App`), `Part`, `math`, `params` (the call's `params`) and
   `show(shape, name)`, which puts a shape into the document as the `Part::Feature` `name` and
@@ -557,8 +590,12 @@ python worker/test_mcp.py                          # MCP end to end: opens the w
 
 `test_modelling.py` runs every modelling command on the example plate and checks what is drawn
 and where (planes on faces and origin planes, extrude both ways, fillet, chamfer, mirror three
-ways, patterns about an axis and a hole, copies, deletes), that refused and failed steps leave
-nothing behind, and undoes each step.
+ways, patterns about an axis and a hole, copies, deletes; revolve in a body and outside, about
+an origin axis and about a sketch's own line, a quarter groove measured by volume; lofts in a
+body, ruled, and through three free sketches; a sweep of a free circle along a sketch line and
+of one in the body along the plate's edge; each primitive new, joined and cut, on a face, on
+origin planes and at the origin, sizes and volumes checked), that refused and failed steps
+leave nothing behind, and undoes each step.
 
 `test_worker.py` gives the worker an empty disk cache, checks the scene stream (boxes first,
 progress in faces, each mesh once, biggest first when nothing was tessellated), that a `tree`
@@ -587,8 +624,12 @@ input (then undoes it), holds Alt over a face and checks that its arrow stands u
 pointer, stays there when the pointer moves, stands on the border when Alt goes down off the
 face, and drags into an extrude, drags a fillet's arrow with the pointer (a chamfer started as
 the marking menu starts it) and checks that the size, the preview and the size box follow, types
-3, clicks the box's OK and checks the 3 mm chamfer, writes frames as BMP (`5-edge`, `6-vertex`,
-`7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag`, `11-alt-off-face` are the whole window)
+3, clicks the box's OK and checks the 3 mm chamfer, starts Box with the top face selected
+(Join, 20 mm) and makes it, starts Revolve with a sketch on XZ selected and clicks the sketch's
+line on the Z axis in the view for the axis, makes the revolution, undoes both, writes frames
+as BMP (`5-edge`, `6-vertex`,
+`7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag`, `11-alt-off-face`, `10-box-dialog`,
+`12-revolve-dialog` are the whole window)
 and `report.json` to `<dir>`, and quits. The report's `load` entry is the timeline of the first
 scene (boxes, first meshes, all meshes, in ms after the request, and the worker's cache hits);
 `perf` gives the GPU memory of the scene, the time to decode and upload it, the objects and
@@ -625,6 +666,14 @@ zoomed view. It also runs on other documents, where the `Pad` steps just report 
   drawn over the view without depth, so they show through parts in front of them. The fillet
   preview shows only the faces it adds, and while the arrow is dragged it is one worker reply
   behind.
+- Revolve, sweep and loft have no handle and no preview: the solid shows after OK. A sketch's
+  construction lines are not drawn in the view, so the window cannot pick one as an axis (an
+  agent can, as `Axis0`, ...); draw the axis as a line of the sketch or pick an edge. Outside a
+  body a revolve's axis is an origin axis or an edge only. A Part primitive attached to a face
+  of a body is attached to that face of the body's tip, and follows its number if a later
+  feature renumbers the faces, as a sketch on a face does. A box stood in a face's middle keeps
+  its corner where it was put when its size changes later. The marking menu does not offer
+  these commands yet.
 - Lighting edges under the cursor picks the scene once per resting position; on a scene where
   that takes over 15 ms it is turned off for the session (clicks still pick edges).
 - One element is selected at a time: Shift or Ctrl does not add edges, faces or corners to the

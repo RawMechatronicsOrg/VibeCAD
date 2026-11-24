@@ -176,23 +176,41 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
                     button(ui, &mut out, Action::Undo, Icon::Undo, &undo, s.undo > 0, false, "Ctrl+Z");
                     button(ui, &mut out, Action::Redo, Icon::Redo, &redo, s.redo > 0, false, "Ctrl+Y");
                 });
-                let mut command = |ui: &mut egui::Ui, op: Op| {
-                    button(ui, &mut out, Action::Command(op), Icon::Op(op), op.label(), s.has_doc, s.command == Some(op), op.hint());
+                let mut command = |ui: &mut egui::Ui, op: Op, small: bool| {
+                    let (action, icon, on) = (Action::Command(op), Icon::Op(op), s.command == Some(op));
+                    if small {
+                        small_button(ui, &mut out, action, icon, op.label(), s.has_doc, on, op.hint());
+                    } else {
+                        button(ui, &mut out, action, icon, op.label(), s.has_doc, on, op.hint());
+                    }
                 };
-                group(ui, "CONSTRUCT", |ui| command(ui, Op::Plane));
+                group(ui, "CONSTRUCT", |ui| command(ui, Op::Plane, false));
                 group(ui, "CREATE", |ui| {
-                    command(ui, Op::Sketch);
-                    command(ui, Op::Extrude);
+                    command(ui, Op::Sketch, false);
+                    command(ui, Op::Extrude, false);
+                    command(ui, Op::Revolve, false);
+                    command(ui, Op::Sweep, false);
+                    command(ui, Op::Loft, false);
+                });
+                // Four small buttons in two rows, so that the ribbon still fits a narrow window.
+                group(ui, "PRIMITIVE", |ui| {
+                    egui::Grid::new("primitives").num_columns(2).spacing(vec2(2.0, 4.0)).show(ui, |ui| {
+                        command(ui, Op::Box, true);
+                        command(ui, Op::Cylinder, true);
+                        ui.end_row();
+                        command(ui, Op::Sphere, true);
+                        command(ui, Op::Torus, true);
+                    });
                 });
                 group(ui, "MODIFY", |ui| {
-                    command(ui, Op::Fillet);
-                    command(ui, Op::Chamfer);
+                    command(ui, Op::Fillet, false);
+                    command(ui, Op::Chamfer, false);
                 });
                 group(ui, "PATTERN", |ui| {
-                    command(ui, Op::Mirror);
-                    command(ui, Op::Circular);
-                    command(ui, Op::Linear);
-                    command(ui, Op::Copy);
+                    command(ui, Op::Mirror, false);
+                    command(ui, Op::Circular, false);
+                    command(ui, Op::Linear, false);
+                    command(ui, Op::Copy, false);
                 });
                 group(ui, "DELETE", |ui| {
                     button(ui, &mut out, Action::Delete, Icon::Delete, "Delete", s.has_selection, false, "Delete the selected object (Del)");
@@ -424,6 +442,29 @@ fn button(ui: &mut egui::Ui, out: &mut Vec<Action>, action: Action, icon: Icon, 
         let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 15.0), Vec2::splat(20.0));
         paint_icon(painter, icon_rect, icon, color);
         painter.text(pos2(rect.center().x, rect.bottom() - 9.0), Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), color);
+    }
+    if !hint.is_empty() {
+        r = r.on_hover_text(hint);
+    }
+    if enabled && r.clicked() {
+        out.push(action);
+    }
+}
+
+/// A ribbon button half as high as `button`: its icon left of its name.
+#[allow(clippy::too_many_arguments)]
+fn small_button(ui: &mut egui::Ui, out: &mut Vec<Action>, action: Action, icon: Icon, label: &str, enabled: bool, on: bool, hint: &str) {
+    let (rect, mut r) = ui.allocate_exact_size(vec2(80.0, 21.0), if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let vis = ui.style().interact_selectable(&r, on);
+        let painter = ui.painter();
+        if on || r.hovered() && enabled {
+            painter.rect(rect, 4.0, vis.weak_bg_fill, vis.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let color = if enabled { ui.visuals().text_color() } else { ui.visuals().weak_text_color().gamma_multiply(0.6) };
+        let icon_rect = Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(15.0));
+        paint_icon(painter, icon_rect, icon, color);
+        painter.text(pos2(rect.left() + 25.0, rect.center().y), Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), color);
     }
     if !hint.is_empty() {
         r = r.on_hover_text(hint);

@@ -72,6 +72,14 @@ ENDS_SCENE = {"scene", "open", "new", "set_prop", "set_props", "new_sketch", "sk
 LINK_TYPES = ("App::Link", "App::LinkElement")
 # How FreeCAD's origin planes turn (yaw, pitch, roll): XY faces +Z, XZ -Y, YZ +X.
 BASE_PLANES = {"XY": (0, 0, 0), "XZ": (0, 0, 90), "YZ": (90, 0, 90)}
+BASE_AXES = {"X": (1, 0, 0), "Y": (0, 1, 0), "Z": (0, 0, 1)}
+# The primitives `primitive` makes: FreeCAD's type name, and its sizes as the request names them.
+PRIMITIVES = {
+    "box": ("Box", (("length", "Length"), ("width", "Width"), ("height", "Height"))),
+    "cylinder": ("Cylinder", (("radius", "Radius"), ("height", "Height"))),
+    "sphere": ("Sphere", (("radius", "Radius"),)),
+    "torus": ("Torus", (("radius", "Radius1"), ("radius2", "Radius2"))),
+}
 # The parts of a placement the property panel edits as numbers.
 PLACEMENT_PARTS = ("x", "y", "z", "yaw", "pitch", "roll")
 # Their paths in FreeCAD's expressions.
@@ -320,6 +328,8 @@ class Modelling:
         sub = ref.get("sub") or ""
         if sub.startswith("Edge"):
             return o, [sub]
+        if is_sketch(o) and (sub in ("H_Axis", "V_Axis") or re.fullmatch(r"Axis\d+", sub)):
+            return o, [sub]  # a sketch's own axes, and its construction lines ("Axis0", ...)
         if not sub.startswith("Face"):
             raise ValueError("pick a face, or choose X, Y or Z")
         shape = o.Shape
@@ -473,12 +483,7 @@ class Modelling:
             raise ValueError("the distance must not be zero")
         sketch = o.isDerivedFrom("Part::Part2DObject")
         if sketch:
-            open_wires = [w for w in o.Shape.Wires if not w.isClosed()]
-            if open_wires:
-                raise ValueError("%s has %d open curve(s): an extrude takes closed outlines only; close them, "
-                                 "make them construction, or remove them" % (o.Label, len(open_wires)))
-            if not o.Shape.Wires:
-                raise ValueError("%s has no closed outline to extrude" % o.Label)
+            self._closed_outlines(o, "an extrude", "extrude")
 
         def build(doc, hide):
             if sketch:
@@ -532,6 +537,234 @@ class Modelling:
             return f
 
         return self._model_edit("Chamfer" if chamfer else "Fillet", build)
+
+    # ---- solids from sketches, and primitives -------------------------------------------
+    #
+    # A sketch in a PartDesign body becomes a PartDesign feature of that body (Revolution or
+    # Groove, AdditiveLoft or SubtractiveLoft, AdditivePipe or SubtractivePipe), as extrude makes
+    # a Pad or a Pocket; a sketch outside any body becomes the Part workbench's object (Part
+    # Revolution, Loft, Sweep), as extrude makes a Part Extrusion. A flat face as a profile is
+    # taken through the part's body, as extrude takes it.
+
+    def _closed_outlines(self, o, what, verb):
+        """Refuse a sketch that has open curves, or nothing closed: `what` ("a revolve") takes
+        closed outlines only."""
+        open_wires = [w for w in o.Shape.Wires if not w.isClosed()]
+        if open_wires:
+            raise ValueError("%s has %d open curve(s): %s takes closed outlines only; close them, "
+                             "make them construction, or remove them" % (o.Label, len(open_wires), what))
+        if not o.Shape.Wires:
+            raise ValueError("%s has no closed outline to %s" % (o.Label, verb))
+
+    def _profile_of(self, doc, ref, what, verb, faces):
+        """(body or None, link) for a profile `ref` ({"obj", "sub"}): a sketch (its body, or None
+        when it is free), or a flat face, through its part's body. `faces` remembers the body
+        made for a plain solid, so that two of its faces share it."""
+        o = self._obj(ref.get("obj") or "")
+        sub = ref.get("sub") or ""
+        if o.isDerivedFrom("Part::Part2DObject") and not sub.startswith("Face"):
+            self._closed_outlines(o, what, verb)
+            return self._body_of(o), o
+        if not sub:
+            raise ValueError("%s is not a sketch: pick a sketch, or a flat face" % o.Label)
+        self._flat_face(o, sub)
+        if o.Name not in faces:
+            faces[o.Name] = self._feature_place(doc, o)
+        body, feature = faces[o.Name]
+        return body, (feature, [sub])
+
+    def _cut_needs_body(self, body, cut, o):
+        if body is None and cut:
+            raise ValueError("%s is in no body: a cut takes material from a body's solid" % o.Label)
+
+    def cmd_revolve(self, req):
+        """Turn a profile ("obj", a sketch, or with "sub" a flat face) about "axis" by "angle"
+        degrees (360: all round; negative: the other way): an origin axis {"base": "Z"}, an
+        edge {"obj", "sub": "Edge3"} (a straight edge, a line of a sketch, or a circle's axis), a
+        round face's axis, or a sketch's "V_Axis", "H_Axis" or construction line "Axis0".
+        "cut" cuts it away (a Groove)."""
+        angle = float(req.get("angle", 360.0))
+        if not (math.isfinite(angle) and 1e-7 < abs(angle) <= 360.0 + 1e-9):
+            raise ValueError("the angle must be above 0 and at most 360 degrees")
+        axis = req.get("axis") or {}
+        if not axis:
+            raise ValueError("choose the axis: X, Y or Z, an edge, or a line of the sketch")
+        if "base" in axis and axis["base"] not in BASE_AXES:
+            raise ValueError("no origin axis %s: X, Y or Z" % axis["base"])
+        cut = bool(req.get("cut"))
+        o = self._obj(req["obj"])
+
+        def build(doc, hide):
+            body, profile = self._profile_of(doc, req, "a revolve", "revolve", {})
+            self._cut_needs_body(body, cut, o)
+            if body is None:
+                r = doc.addObject("Part::Revolution", "Revolve")
+                r.Source = o
+                r.Solid = True
+                r.Angle = angle
+                if "base" in axis:
+                    r.Base = FreeCAD.Vector()
+                    r.Axis = FreeCAD.Vector(*BASE_AXES[axis["base"]])
+                else:
+                    sub = axis.get("sub") or ""
+                    if not sub.startswith("Edge"):
+                        raise ValueError("outside a body the axis is an origin axis or an edge")
+                    r.AxisLink = (self._obj(axis["obj"]), [sub])
+                return r
+            f = self._new_in_body(body, "PartDesign::Groove" if cut else "PartDesign::Revolution",
+                                  "Groove" if cut else "Revolve")
+            f.Profile = profile
+            f.ReferenceAxis = self._axis_link(body, axis, flat_ok=False)
+            f.Angle = abs(angle)
+            f.Reversed = angle < 0
+            return f
+
+        return self._model_edit("Groove" if cut else "Revolve", build)
+
+    def cmd_loft(self, req):
+        """A solid through "sections" in their order: two or more sketches (or flat faces)
+        [{"obj"}, {"obj", "sub"}, ...]. "ruled": straight between sections, else smooth;
+        "closed": back from the last to the first; "cut": cut it away."""
+        refs = list(req.get("sections") or [])
+        if len(refs) < 2:
+            raise ValueError("a loft needs two or more sections")
+        cut = bool(req.get("cut"))
+
+        def build(doc, hide):
+            faces = {}
+            placed = [self._profile_of(doc, r, "a loft", "loft", faces) for r in refs]
+            bodies = {b.Name if b is not None else None for b, _ in placed}
+            if len(bodies) > 1:
+                raise ValueError("the sections are in different bodies (or some in none): a loft's sections "
+                                 "are all in one body, or all outside bodies")
+            body = placed[0][0]
+            self._cut_needs_body(body, cut, self._obj(refs[0]["obj"]))
+            if body is None:
+                loft = doc.addObject("Part::Loft", "Loft")
+                loft.Sections = [link for _, link in placed]
+            else:
+                loft = self._new_in_body(body, "PartDesign::SubtractiveLoft" if cut else "PartDesign::AdditiveLoft",
+                                         "Loft")
+                loft.Profile = placed[0][1]
+                loft.Sections = [link if isinstance(link, tuple) else (link, [""]) for _, link in placed[1:]]
+            loft.Ruled = bool(req.get("ruled"))
+            loft.Closed = bool(req.get("closed"))
+            if body is None:
+                loft.Solid = True
+            return loft
+
+        return self._model_edit("Loft", build)
+
+    def cmd_sweep(self, req):
+        """Sweep a profile ("obj", a sketch, or with "sub" a flat face) along "path": a sketch
+        {"obj"} (all its lines, one connected curve), or edges of one object {"obj", "subs":
+        ["Edge3", ...]}. "frenet" keeps the profile's turn along a curve in space (a helix);
+        "cut" cuts it away."""
+        path = req.get("path") or {}
+        if not path.get("obj"):
+            raise ValueError("choose the path: a sketch, or edges")
+        subs = list(path.get("subs") or [])
+        if path.get("sub"):
+            subs.append(path["sub"])
+        if not all(isinstance(x, str) and x.startswith("Edge") for x in subs):
+            raise ValueError("a path is a sketch or edges")
+        spine = self._obj(path["obj"])
+        if not subs and not spine.isDerivedFrom("Part::Part2DObject"):
+            raise ValueError("%s is not a sketch: pick a sketch, or edges, for the path" % spine.Label)
+        for x in subs:
+            self._element(spine, x)
+        cut = bool(req.get("cut"))
+        o = self._obj(req["obj"])
+
+        def build(doc, hide):
+            body, profile = self._profile_of(doc, req, "a sweep", "sweep", {})
+            self._cut_needs_body(body, cut, o)
+            if body is None:
+                sw = doc.addObject("Part::Sweep", "Sweep")
+                sw.Sections = [o]
+                sw.Spine = (spine, subs)
+                sw.Solid = True
+                sw.Frenet = bool(req.get("frenet"))
+                return sw
+            sw = self._new_in_body(body, "PartDesign::SubtractivePipe" if cut else "PartDesign::AdditivePipe", "Sweep")
+            sw.Profile = profile
+            sw.Spine = (spine, subs)
+            sw.Mode = "Frenet" if req.get("frenet") else "Standard"
+            return sw
+
+        return self._model_edit("Sweep", build)
+
+    def cmd_primitive(self, req):
+        """A box, cylinder, sphere or torus ("kind"), sized by "length", "width", "height",
+        "radius" and "radius2" (the torus's tube) as it takes them (FreeCAD's sizes for those
+        left out). "plane" places it: a flat face (in the face's middle), a construction plane,
+        or an origin plane {"base": "XY"}; none is the origin. "mode": "new" a solid of its own
+        (Part workbench, attached to the face or plane so it follows); "join" or "cut" a
+        PartDesign feature added to or cut from the body (of the face, of the plane, of
+        "context", or the only body), a cut going into the material behind the plane."""
+        kind = req.get("kind")
+        if kind not in PRIMITIVES:
+            raise ValueError("no primitive %r: box, cylinder, sphere or torus" % kind)
+        name, props = PRIMITIVES[kind]
+        sizes = {}
+        for key, prop in props:
+            if req.get(key) is not None:
+                v = float(req[key])
+                if not (math.isfinite(v) and v > 0):
+                    raise ValueError("%s must be above zero" % key)
+                sizes[prop] = v
+        mode = req.get("mode") or "new"
+        if mode not in ("new", "join", "cut"):
+            raise ValueError("mode is new, join or cut")
+        ref = req.get("plane") or None
+        if ref is not None and "base" in ref and ref["base"] not in BASE_PLANES:
+            raise ValueError("no origin plane %s: XY, XZ or YZ" % ref["base"])
+
+        def build(doc, hide):
+            support = None
+            if mode == "new":
+                p = doc.addObject("Part::" + name, name)
+                if ref is not None and "base" in ref:
+                    p.Placement = FreeCAD.Placement(FreeCAD.Vector(), FreeCAD.Rotation(*BASE_PLANES[ref["base"]]))
+                elif ref is not None:
+                    o, sub = self._obj(ref.get("obj") or ""), ref.get("sub") or ""
+                    if sub:
+                        self._flat_face(o, sub)
+                    elif not o.isDerivedFrom("PartDesign::Plane"):
+                        raise ValueError("%s is not a plane: pick a flat face or a plane" % o.Label)
+                    support = [(o, sub)]
+            else:
+                body, support = self._sketch_support(doc, ref or {"base": "XY"}, req.get("context"))
+                if body is None:
+                    raise ValueError("%s is in no body: choose New solid" % support[0][0].Label)
+                if mode == "cut" and body.Tip is None:
+                    raise ValueError("%s has no solid to cut from" % body.Label)
+                p = self._new_in_body(body, "PartDesign::%s%s" % ("Additive" if mode == "join" else "Subtractive", name),
+                                      name)
+            for prop, v in sizes.items():
+                setattr(p, prop, v)
+            if kind == "torus" and p.Radius2.Value >= p.Radius1.Value:
+                raise ValueError("the tube's radius (%g) must be below the ring's (%g)" % (p.Radius2.Value, p.Radius1.Value))
+            if support is None:
+                return p
+            sub = support[0][1]
+            p.AttachmentSupport = support
+            p.MapMode = "FlatFace" if sub else "ObjectXY"
+            # A cut goes into the material: the primitive's Z turned to point behind the plane.
+            turn = FreeCAD.Rotation(FreeCAD.Vector(1, 0, 0), 180 if mode == "cut" else 0)
+            at = FreeCAD.Vector()
+            if sub:
+                # On a face: stood in its middle (a box by the middle of its bottom), found in
+                # the attached frame as it is with no offset.
+                doc.recompute()
+                shape, matrix, _ = placed_shape(support[0][0])
+                at = p.getGlobalPlacement().inverse().multVec(matrix.multVec(shape.getElement(sub).CenterOfMass))
+                at.z = 0
+            foot = FreeCAD.Vector(p.Length.Value / 2, p.Width.Value / 2, 0) if kind == "box" and sub else FreeCAD.Vector()
+            p.AttachmentOffset = FreeCAD.Placement(at - turn.multVec(foot), turn)
+            return p
+
+        return self._model_edit(name, build)
 
     # ---- sketches ------------------------------------------------------------------------
 
@@ -3778,9 +4011,9 @@ def _is_container(o):
 
 def _profiles(o):
     """The sketches a feature is built from: a Pad's or Pocket's profile, a loft's sections, a
-    sweep's spine."""
+    sweep's spine, a Part Revolution's source."""
     links = []
-    for prop in ("Profile", "Spine"):
+    for prop in ("Profile", "Spine", "Source"):
         v = getattr(o, prop, None) if prop in o.PropertiesList else None
         links.append(v[0] if isinstance(v, tuple) else v)
     if "Sections" in o.PropertiesList:

@@ -22,8 +22,8 @@ with an earlier state. To try an edit without making it, pass dry_run: the docum
 the result is a trial state (\"t1\", ...) that diff and slice take like any other. A sketch's dimensions \
 are properties named \"Constraints.<name>\" (get_sketch lists them). To model: new_sketch on a plane or \
 flat face, sketch_edit to draw, constrain and dimension (each reply has a picture of the sketch and its \
-closed profiles), then extrude the sketch. For shapes sketches and properties do not make (generated \
-surfaces, lofts, anything computed) run_script runs Python in the window's FreeCAD as one undoable step, \
+closed profiles), then extrude, revolve, loft or sweep sketches; primitive makes a box, cylinder, sphere \
+or torus. For shapes sketches and properties do not make (generated surfaces, anything computed) run_script runs Python in the window's FreeCAD as one undoable step, \
 with the same states and dry_run. After modelling, call validate: it lists the degenerate places \
 (thin walls, narrow gaps, steps, sharp edges) that sketches missing each other by a hair leave, each with \
 the feature that made it. Nothing is written to disk until save. Lengths are in mm, \
@@ -140,6 +140,55 @@ pub fn tools() -> Value {
                 "distance": { "type": "number", "description": "mm along the sketch's (or face's) normal; negative cuts." },
                 "symmetric": { "type": "boolean", "description": "Half to each side of the sketch." }
             }, "required": ["object", "distance"] }
+        },
+        {
+            "name": "revolve",
+            "description": "Turn a sketch's closed profiles (or a flat face of a part) about an axis: a PartDesign Revolution (a Groove with cut) when the sketch is in a body, else a Part Revolution. One undo step; returns state_before and state_after.",
+            "inputSchema": { "type": "object", "properties": {
+                "object": { "type": "string", "description": "A sketch, or the part whose flat face is turned." },
+                "face": { "type": "string", "description": "For a part: its flat face, e.g. \"Face6\"." },
+                "axis": { "type": "object", "description": "{base: \"X\" | \"Y\" | \"Z\"} (the origin's axes), or {object, edge: \"Edge3\"}: a straight edge of a part or a line of a sketch; in a body also a sketch's \"V_Axis\", \"H_Axis\" or construction line \"Axis0\" as the edge." },
+                "angle": { "type": "number", "description": "Degrees, default 360; negative turns the other way." },
+                "cut": { "type": "boolean", "description": "Cut it away from the body (a Groove)." }
+            }, "required": ["object", "axis"] }
+        },
+        {
+            "name": "loft",
+            "description": "A solid through two or more sketches (closed profiles) in the order given: a PartDesign AdditiveLoft (SubtractiveLoft with cut) when they are in a body, else a Part Loft. One undo step.",
+            "inputSchema": { "type": "object", "properties": {
+                "sections": { "type": "array", "minItems": 2, "items": { "type": "object", "properties": {
+                    "object": { "type": "string" }, "face": { "type": "string", "description": "A flat face of a part instead of a sketch." }
+                }, "required": ["object"] } },
+                "ruled": { "type": "boolean", "description": "Straight between sections instead of smooth." },
+                "closed": { "type": "boolean", "description": "Back from the last section to the first." },
+                "cut": { "type": "boolean" }
+            }, "required": ["sections"] }
+        },
+        {
+            "name": "sweep",
+            "description": "Sweep a sketch's closed profile (or a flat face) along a path: a PartDesign AdditivePipe (SubtractivePipe with cut) in a body, else a Part Sweep. The profile should stand across the path's start. One undo step.",
+            "inputSchema": { "type": "object", "properties": {
+                "object": { "type": "string", "description": "The profile sketch, or the part whose flat face is swept." },
+                "face": { "type": "string" },
+                "path": { "type": "object", "description": "{object: a sketch} (all its lines, one connected curve), or {object, edges: [\"Edge3\", ...]} for edges of a part." },
+                "frenet": { "type": "boolean", "description": "Keep the profile's turn along a curve in space (a helix)." },
+                "cut": { "type": "boolean" }
+            }, "required": ["object", "path"] }
+        },
+        {
+            "name": "primitive",
+            "description": "A box, cylinder, sphere or torus. mode \"new\" (default): a Part solid of its own, attached to the face or plane; \"join\" or \"cut\": a PartDesign additive or subtractive primitive in the body of the face or plane (or of body, or the only body), a cut going into the material behind the plane. On a face it stands in the face's middle (a box by the middle of its bottom); on a plane or with none, at its origin (a box by its corner). One undo step.",
+            "inputSchema": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": ["box", "cylinder", "sphere", "torus"] },
+                "length": { "type": "number", "description": "Box, along the plane's X (mm)." },
+                "width": { "type": "number", "description": "Box, along the plane's Y." },
+                "height": { "type": "number", "description": "Box and cylinder, along the plane's normal." },
+                "radius": { "type": "number", "description": "Cylinder, sphere; the torus's ring." },
+                "radius2": { "type": "number", "description": "The torus's tube, below radius." },
+                "plane": { "type": "object", "description": "{base: \"XY\" | \"XZ\" | \"YZ\"}, {object, face} for a flat face, or {object} for a construction plane. Leave out for the origin." },
+                "mode": { "type": "string", "enum": ["new", "join", "cut"] },
+                "body": { "type": "string", "description": "The body to join or cut on an origin plane." }
+            }, "required": ["kind"] }
         },
         {
             "name": "set_property",

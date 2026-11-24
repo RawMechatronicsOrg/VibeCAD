@@ -9,6 +9,7 @@ and closes the window at the end; the sample on disk is not changed.
 """
 import base64
 import json
+import math
 import os
 import subprocess
 import sys
@@ -205,6 +206,24 @@ def main(exe, out):
         assert not err and len(imgs) == 1, text[:300]
         err, text, _ = m.tool("validate", validators=["nope"])
         assert err, "an unknown validator is refused"
+        # A box of its own at the origin, then a cylinder turned round Z from a sketch on XZ in
+        # the plate's body: a quarter of it in the plate's corner already.
+        err, text, _ = m.tool("primitive", kind="box", length=5, width=5, height=5, plane={"base": "XY"})
+        box = json_part(text)
+        print("primitive:", err, box["created"], box["changed_bodies"])
+        assert not err and box["changed_bodies"], text[:300]
+        err, text, _ = m.tool("new_sketch", plane={"base": "XZ"}, body="Body")
+        turned = json_part(text)["created"]
+        m.tool("sketch_edit", object=turned, add=[{"type": "rectangle", "corner": [0, 0], "opposite": [10, 30]}])
+        err, text, _ = m.tool("revolve", object=turned, axis={"base": "Z"})
+        rev = json_part(text)
+        err2, text2, _ = m.tool("diff", before=rev["state_before"], sections=False)
+        added = json_part(text2)["bodies"][0]["added"]["volume"]
+        print("revolve:", err, rev["created"], "added", added)
+        assert not err and abs(added - math.pi * 100 * (30 - 6 / 4)) < 1e-2, (text[:300], text2[:300])
+        err, text, _ = m.tool("revolve", object=turned, axis={"object": "Body"})
+        print("revolve about a whole body refused:", err, text[:90])
+        assert err
         err, text, _ = m.tool("diff", before="s99")
         print("bad state refused:", err, text[:60])
         assert err

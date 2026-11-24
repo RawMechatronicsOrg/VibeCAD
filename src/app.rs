@@ -483,7 +483,8 @@ impl App {
                 Some(s) => format!("{label}.{s}"),
                 None => label.to_string(),
             },
-            whole: node.is_some_and(|n| n.kind == "PartDesign::Plane" || n.kind == "Sketcher::SketchObject"),
+            whole: node.is_some_and(|n| n.kind == "PartDesign::Plane" || n.kind == SKETCH),
+            sketch: node.is_some_and(|n| n.kind == SKETCH),
         }
     }
 
@@ -2167,6 +2168,79 @@ impl App {
                     self.undo(false);
                 }
                 self.command = None;
+                t.stage = Stage::SolidsBox;
+            }
+            Stage::SolidsBox => {
+                // The plate's top face selected, then Box from the ribbon: a box joined there.
+                t.report["top_before_box"] = json!(self.top_z());
+                self.select(Some(Selection { obj: "Pocket".into(), sub: Some("Face5".into()), face_id: 0 }));
+                self.start_command(Op::Box);
+                t.log("box on Pocket.Face5", json!({ "command": self.command.as_ref().map(|c| c.op.title()) }));
+                t.stage = Stage::SolidsBoxShot;
+            }
+            Stage::SolidsBoxShot => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "10-box-dialog.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                t.log("box dialog", json!({ "window": shot, "request": self.command.as_ref().and_then(|c| c.request(None).ok()).map(|r| r.1) }));
+                self.run_command();
+                t.stage = Stage::SolidsBoxMade;
+            }
+            Stage::SolidsBoxMade => {
+                let made = self.selection.as_ref().map(|s| s.obj.clone());
+                let kind = made.as_ref().and_then(|m| self.tree.nodes.get(m)).map(|n| n.kind.clone());
+                let shot = self.capture(&t, "11-box.bmp");
+                t.log("box made", json!({ "made": made, "type": kind, "top_z": self.top_z(), "dialog_open": self.command.is_some(), "error": self.error, "frame": shot }));
+                if kind.as_deref() == Some("PartDesign::AdditiveBox") {
+                    self.undo(false);
+                }
+                t.stage = Stage::SolidsRevolve;
+            }
+            Stage::SolidsRevolve => {
+                t.log("box undone", json!({ "top_z": self.top_z(), "undo": self.tree.undo }));
+                // A 30 x 10 rectangle on the body's XZ plane, from the Z axis out.
+                let code = "import Sketcher\nbody = doc.getObject('Body')\nxz = [f for f in body.Origin.OriginFeatures if f.Role == 'XZ_Plane'][0]\nsk = body.newObject('Sketcher::SketchObject', 'Turned')\nsk.AttachmentSupport = [(xz, '')]\nsk.MapMode = 'FlatFace'\npts = [(0, 0), (30, 0), (30, 10), (0, 10)]\nfor i in range(4):\n    a, b = pts[i], pts[(i + 1) % 4]\n    sk.addGeometry(Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0)))\nfor i in range(4):\n    sk.addConstraint(Sketcher.Constraint('Coincident', i, 2, (i + 1) % 4, 1))\n";
+                self.request("script", json!({ "code": code, "title": "Sketch to turn" }), Pending::Edit);
+                t.stage = Stage::SolidsAxis;
+            }
+            Stage::SolidsAxis if self.command.is_none() => {
+                self.select(Some(Selection { obj: "Turned".into(), sub: None, face_id: 0 }));
+                self.start_command(Op::Revolve);
+                t.log("revolve with the sketch selected", json!({ "error": self.error, "wants_sketches": self.command.as_ref().map(|c| c.wants_sketches()) }));
+                if self.command.is_none() {
+                    t.stage = Stage::Done;
+                }
+            }
+            Stage::SolidsAxis => {
+                // The sketch's lines come from the worker; then its line on the Z axis is clicked.
+                let picked = self.selftest_click_line("Turned", |p| p.x.abs() < 1e-3 && p.y.abs() < 1e-3, ctx.pixels_per_point());
+                if picked.is_none() && t.frames_idle < 60 {
+                    self.selftest = Some(t);
+                    return;
+                }
+                let request = self.command.as_ref().map(|c| c.request(None).map(|r| r.1));
+                t.log("axis clicked", json!({ "picked": picked, "info": self.info, "request": format!("{request:?}") }));
+                t.stage = if picked.is_some() { Stage::SolidsAxisShot } else { Stage::Done };
+            }
+            Stage::SolidsAxisShot => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "12-revolve-dialog.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                t.log("revolve dialog", json!({ "window": shot }));
+                self.run_command();
+                t.stage = Stage::SolidsRevolved;
+            }
+            Stage::SolidsRevolved => {
+                let made = self.selection.as_ref().map(|s| s.obj.clone());
+                let kind = made.as_ref().and_then(|m| self.tree.nodes.get(m)).map(|n| n.kind.clone());
+                let bbox = self.scene.as_ref().and_then(|s| s.data.bbox).map(|(lo, hi)| [lo.to_array(), hi.to_array()]);
+                let shot = self.capture(&t, "13-revolved.bmp");
+                t.log("revolve made", json!({ "made": made, "type": kind, "bbox": bbox, "dialog_open": self.command.is_some(), "error": self.error, "frame": shot }));
+                if kind.as_deref() == Some("PartDesign::Revolution") {
+                    self.undo(false);
+                }
                 t.stage = Stage::Done;
             }
             Stage::Done => {
@@ -2346,6 +2420,33 @@ impl App {
                 )),
                 None => Err("distance: a number of mm, negative to cut".into()),
             },
+            "revolve" => agent_ref(&a["axis"], "edge").map(|axis| {
+                let args = json!({ "obj": s("object"), "sub": a["face"], "axis": axis, "angle": a["angle"].as_f64().unwrap_or(360.0), "cut": a["cut"] });
+                self.request("revolve", args, Pending::Edit)
+            }),
+            "loft" => match a["sections"].as_array() {
+                Some(list) => list.iter().map(|v| agent_ref(v, "face")).collect::<Result<Vec<_>, _>>().map(|sections| {
+                    self.request("loft", json!({ "sections": sections, "ruled": a["ruled"], "closed": a["closed"], "cut": a["cut"] }), Pending::Edit)
+                }),
+                None => Err("sections: a list of {object} (sketches) or {object, face}, in order".into()),
+            },
+            "sweep" => match a["path"]["object"].as_str() {
+                Some(o) => {
+                    let path = json!({ "obj": o, "subs": a["path"]["edges"] });
+                    Ok(self.request("sweep", json!({ "obj": s("object"), "sub": a["face"], "path": path, "frenet": a["frenet"], "cut": a["cut"] }), Pending::Edit))
+                }
+                None => Err("path: {object} for a sketch, or {object, edges: [\"Edge3\", ...]}".into()),
+            },
+            "primitive" => {
+                let plane = if a["plane"].is_null() { Ok(Value::Null) } else { agent_plane(&a["plane"]) };
+                plane.map(|plane| {
+                    let mut args = json!({ "kind": s("kind"), "plane": plane, "mode": a["mode"], "context": a["body"] });
+                    for key in ["length", "width", "height", "radius", "radius2"] {
+                        args[key] = a[key].clone();
+                    }
+                    self.request("primitive", args, Pending::Edit)
+                })
+            }
             "set_property" | "set_properties" => {
                 let changes = match a.get("dry_run") {
                     None | Some(Value::Bool(_)) if call.tool == "set_property" => Ok(vec![a.clone()]),
@@ -2565,6 +2666,19 @@ fn agent_plane(p: &Value) -> Result<Value, String> {
     match p["object"].as_str() {
         Some(o) => Ok(json!({ "obj": o, "sub": p["face"].as_str().unwrap_or("") })),
         None => Err("plane: {base: \"XY\" | \"XZ\" | \"YZ\"}, or {object, face} for a flat face, or {object} for a construction plane".into()),
+    }
+}
+
+/// An origin axis or an element as the agent gives it ({base} | {object, <element>} | {object}),
+/// as the worker takes a reference ({base} | {obj, sub} | {obj}); `element` names the key.
+fn agent_ref(p: &Value, element: &str) -> Result<Value, String> {
+    if let Some(b) = p["base"].as_str() {
+        return Ok(json!({ "base": b }));
+    }
+    match (p["object"].as_str(), p[element].as_str()) {
+        (Some(o), Some(sub)) => Ok(json!({ "obj": o, "sub": sub })),
+        (Some(o), None) => Ok(json!({ "obj": o })),
+        (None, _) => Err(format!("give {{base}} or {{object, {element}}}")),
     }
 }
 
