@@ -113,7 +113,7 @@ MAX_FINDINGS = 1000
 MAX_PLACES = 100
 MAX_VALIDATE_FACES = 20000
 # Requests answered while a scene streams, between two of its frames: they only read.
-ANSWERED_DURING_SCENE = {"tree", "props", "sketch", "edges", "face"}
+ANSWERED_DURING_SCENE = {"tree", "props", "sketch", "edges", "face", "fillet_preview"}
 # Tessellators that have not connected this long after their start are given up.
 TESSELLATOR_START_SECONDS = 60
 
@@ -685,19 +685,23 @@ class Modelling:
                 continue
             if len(pts) < 2:
                 continue
-            mid = e.valueAt(e.FirstParameter + 0.5 * (e.LastParameter - e.FirstParameter))
+            mid_t = e.FirstParameter + 0.5 * (e.LastParameter - e.FirstParameter)
+            mid = e.valueAt(mid_t)
             out_dir = FreeCAD.Vector()
+            normals = []
             for fi in faces_of[i]:
                 f = shape.Faces[fi]
                 try:
                     u, v = f.Surface.parameter(mid)
-                    out_dir = out_dir + f.normalAt(u, v)
+                    normals.append(f.normalAt(u, v))
+                    out_dir = out_dir + normals[-1]
                 except Exception:
                     pass
             out.append({"i": i + 1, "faces": faces_of[i],
                         "points": [_vec(m.multVec(p)) for p in pts],
                         "mid": _vec(m.multVec(mid)),
-                        "out": _vec(_direction(m, mid, out_dir))})
+                        "out": _vec(_direction(m, mid, out_dir)),
+                        "convex": _convex(e, mid_t, [shape.Faces[fi] for fi in faces_of[i]], normals, tol)})
         # The corners: per vertex its number ("Vertex<i>"), where it is and the edges (0-based)
         # that end there, so that the view picks only corners of faces it sees.
         corner = {}
@@ -739,6 +743,56 @@ class Modelling:
         return {"obj": o.Name, "sub": sub, "planar": isinstance(face.Surface, Part.Plane),
                 "center": _vec(m.multVec(center)), "normal": _vec(_direction(m, center, normal)),
                 "points": [_vec(m.multVec(p)) for p in pts], "triangles": [list(t) for t in tris]}
+
+    def cmd_fillet_preview(self, req):
+        """What a fillet ("chamfer": false) or chamfer of "size" on the edges "subs" (a face
+        stands for its edges) would make, without touching the document: the faces it adds (the
+        round or the bevel), triangulated in document coordinates as "faces": [{"points",
+        "triangles"}]. A size the shape cannot take is an error, as the fillet itself would be."""
+        o, shape, m = self._placed(req["obj"])
+        size = float(req["size"])
+        if not (math.isfinite(size) and size > 0):
+            raise ValueError("the size must be above zero")
+        edges = []
+        for sub in req.get("subs") or []:
+            el = shape.getElement(sub)
+            for e in el.Edges if sub.startswith("Face") else [el]:
+                if not any(e.isSame(x) for x in edges):
+                    edges.append(e)
+        if not edges:
+            raise ValueError("pick the edges to round")
+        try:
+            made = shape.makeChamfer(size, edges) if req.get("chamfer") else shape.makeFillet(size, edges)
+        except Part.OCCError:
+            made = None
+        if made is None or made.isNull() or not made.Faces:
+            raise ValueError("FreeCAD cannot round these edges by %g mm" % size)
+        # A face of the result is new when its middle lies on none of the old faces. Only those
+        # near the edges are looked at.
+        near = edges[0].BoundBox
+        for e in edges[1:]:
+            near.add(e.BoundBox)
+        near.enlarge(2 * size + self._detail(shape))
+        old = Part.makeCompound(shape.Faces)
+        tol = self._detail(shape)
+        out = []
+        for f in made.Faces:
+            if not f.BoundBox.intersect(near):
+                continue
+            try:
+                pts, tris = f.tessellate(tol)
+                if not tris:
+                    continue
+                # A point on the face: the middle of its largest triangle, put on its surface.
+                a, b, c = max(tris, key=lambda t: (pts[t[1]] - pts[t[0]]).cross(pts[t[2]] - pts[t[0]]).Length)
+                mid = (pts[a] + pts[b] + pts[c]) * (1.0 / 3.0)
+                mid = f.Surface.value(*f.Surface.parameter(mid))
+                if old.distToShape(Part.Vertex(mid))[0] < min(1e-4, size * 0.01):
+                    continue
+            except Exception:
+                continue
+            out.append({"points": [_vec(m.multVec(p)) for p in pts], "triangles": [list(t) for t in tris]})
+        return {"obj": o.Name, "faces": out}
 
     def cmd_mirror(self, req):
         """Mirror a part across a plane. "join": the mirror image is added to the part's own
@@ -909,6 +963,26 @@ def commit_transaction(doc):
     `abort_transaction`), which a transaction that changed nothing leaves open."""
     doc.commitTransaction()
     FreeCAD.closeActiveTransaction(False)
+
+
+def _convex(edge, t, faces, normals, tol):
+    """Whether the solid's corner at `edge` (parameter `t`) sticks out, as a box's edges do, or
+    goes in, as the inside corner of an L does: there the second face turns away from the
+    first one's normal. True when it cannot tell (an edge of one face, a seam)."""
+    if len(faces) != 2 or len(normals) != 2:
+        return True
+    try:
+        at, tangent = edge.valueAt(t), edge.tangentAt(t)
+        into = tangent.cross(normals[1])  # along the second face, away from the edge or towards it
+        if into.Length < 1e-9:
+            return True  # tangent faces: smooth, not a corner
+        into.normalize()
+        step = max(10 * tol, 1e-3)
+        if not faces[1].isInside(at + into * step, tol, True):
+            into = into * -1
+        return into.dot(normals[0]) < 0
+    except Exception:
+        return True
 
 
 def _direction(m, at, d):

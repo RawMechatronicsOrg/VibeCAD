@@ -505,7 +505,7 @@ pub fn wheel_choice(delta: Vec2, n: usize) -> Option<usize> {
 }
 
 /// The wheel around `center`: a segment per choice with its icon and name, the one pointed at
-/// (`hot`) lit; with no choices a grey ring saying so. `what` names what it acts on.
+/// (`hot`) lit. `what` names what it acts on.
 pub fn paint_wheel(painter: &egui::Painter, center: Pos2, choices: &[Op], hot: Option<usize>, pointer: Option<Pos2>, what: &str) {
     let (fill, ink, rim) = if painter.ctx().global_style().visuals.dark_mode {
         (Color32::from_rgba_unmultiplied(34, 38, 46, 235), Color32::from_gray(225), Color32::from_gray(90))
@@ -531,9 +531,6 @@ pub fn paint_wheel(painter: &egui::Painter, center: Pos2, choices: &[Op], hot: O
     };
     let font = |size| egui::FontId::proportional(size);
     let n = choices.len();
-    if n == 0 {
-        sector(0.0, TAU, fill.gamma_multiply(0.6));
-    }
     for (k, &op) in choices.iter().enumerate() {
         let (mid, half) = (wheel_angle(k, n), PI / n as f32);
         let on = hot == Some(k);
@@ -546,10 +543,6 @@ pub fn paint_wheel(painter: &egui::Painter, center: Pos2, choices: &[Op], hot: O
     painter.circle_stroke(center, WHEEL_OUT, Stroke::new(1.0, rim));
     painter.circle_stroke(center, WHEEL_IN, Stroke::new(1.0, rim));
     painter.text(center - vec2(0.0, WHEEL_OUT + 6.0), egui::Align2::CENTER_BOTTOM, what, font(12.0), ink);
-    if n == 0 {
-        painter.text(center + vec2(0.0, WHEEL_OUT + 6.0), egui::Align2::CENTER_TOP, "nothing to do here yet", font(12.0), ink);
-        return;
-    }
     // Which way the pointer points, from the middle.
     if let Some(p) = pointer.filter(|p| (*p - center).length() > WHEEL_DEAD) {
         let d = (p - center).normalized();

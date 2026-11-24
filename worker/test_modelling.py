@@ -181,7 +181,28 @@ def test_fillet(s):
         x, y = e["mid"][0], e["mid"][1]
         # Out of the corner: away from the plate's middle, flat.
         assert e["out"][0] * (x - 40) > 0 and e["out"][1] * (y - 25) > 0 and abs(e["out"][2]) < 1e-6, e
-    r = s.call("fillet", obj="Pocket", subs=["Edge%d" % e["i"] for e in vertical], size=5.0)
+        assert e["convex"], e
+    # An L: its inside corner goes in, the others stick out.
+    s.call("script", code='show(Part.makeBox(20, 20, 10).fuse(Part.makeBox(10, 40, 10)).removeSplitter(), "L")')
+    upright = [e for e in s.call("edges", obj="L")["edges"] if abs(e["points"][0][2] - e["points"][-1][2]) > 9.9]
+    inside = [e["convex"] for e in upright if close(e["mid"][:2], [10, 20])]
+    assert inside == [False] and sum(e["convex"] for e in upright) == len(upright) - 1, upright
+    s.undo_all()
+    # The preview the handle shows while dragged: the four rounds, or the four bevels, only.
+    undo_before = s.tree()["undo"]
+    subs = ["Edge%d" % e["i"] for e in vertical]
+    for chamfer in (False, True):
+        p = s.call("fillet_preview", obj="Pocket", subs=subs, size=5.0, chamfer=chamfer)
+        assert len(p["faces"]) == 4, [len(f["points"]) for f in p["faces"]]
+        for f in p["faces"]:
+            # Each lies in a corner, within 5 mm of it, over the plate's height.
+            xs, ys, zs = zip(*f["points"])
+            assert min(min(xs), 80 - max(xs)) < 1e-6 and max(xs) - min(xs) <= 5 + 1e-6, xs
+            assert max(ys) - min(ys) <= 5 + 1e-6 and min(zs) > -1e-6 and max(zs) < 6 + 1e-6, (ys, zs)
+    assert s.tree()["undo"] == undo_before, "a preview is no step"
+    err = s.fails("fillet_preview", obj="Pocket", subs=subs, size=40.0)
+    print("fillet preview: four rounds, four bevels; too large refused (%s)" % err)
+    r = s.call("fillet", obj="Pocket", subs=subs, size=5.0)
     drawn, bbox = s.drawn()
     assert drawn == [r["created"]] and close(bbox, [0, 0, 0, 80, 50, 6]), (drawn, bbox)
     s.undo_all()

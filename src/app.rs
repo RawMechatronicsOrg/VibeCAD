@@ -38,6 +38,8 @@ enum Pending {
     Create,
     /// The edges of an object, for picking them; asked in the given model generation.
     Edges(String, u64),
+    /// What a fillet or chamfer would add, for its `fillet` request, asked in the given generation.
+    FilletPreview(u64, Value),
     /// A face, for its handle and preview.
     Face(u64),
     /// Saving to this file; it becomes the document's file once saved.
@@ -646,7 +648,7 @@ impl App {
                     }
                     let Some(kind) = self.pending.remove(&r.id) else { continue };
                     match r.result {
-                        Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_)) => self.on_geometry_error(&kind),
+                        Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_) | Pending::FilletPreview(..)) => self.on_geometry_error(&kind),
                         Err(e) => {
                             if let Pending::ScanMask { obj, file } = &kind {
                                 self.scan_mask_done(obj, file.as_deref());
@@ -720,6 +722,7 @@ impl App {
                 }
                 Pending::Edges(_, g) => self.on_edges(g, &v),
                 Pending::Face(g) => self.on_face(g, &v),
+                Pending::FilletPreview(g, args) => self.on_preview(g, args, Some(&v)),
                 Pending::Create => {
                     // The command did its step: close its dialog and select what it made.
                     self.command = None;
@@ -1961,6 +1964,89 @@ impl App {
             Stage::FilletUndo => {
                 let gone = t.report["fillet"].as_str().is_some_and(|f| !self.tree.nodes.contains_key(f));
                 t.log("undo the fillet", json!({ "gone": gone, "undo": self.tree.undo, "redo": self.tree.redo }));
+                t.stage = Stage::FaceAlt;
+            }
+            Stage::FaceAlt => {
+                // A face of the part, picked as a click would.
+                let (w, h) = self.renderer.size().unwrap_or((1, 1));
+                let mut points = vec![(0.62f32, 0.70f32)];
+                points.extend(self.geometry_points());
+                let hit = points.into_iter().find_map(|(fx, fy)| self.face_at((w as f32 * fx) as u32, (h as f32 * fy) as u32));
+                t.log("face for push-pull", json!({ "picked": hit.as_ref().map(|h| &h.1) }));
+                self.select(hit.map(|h| h.0));
+                // The undo changed the model: the part's edges are asked again, for the fillet steps.
+                let part = t.report["part"].as_str().unwrap_or("").to_string();
+                self.ask_edges(&part);
+                t.stage = Stage::FaceAltCheck;
+            }
+            Stage::FaceAltCheck => {
+                t.log("face, no Alt", self.selftest_handle());
+                t.inject.focus = true;
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::ALT));
+                t.stage = Stage::FaceAltShot;
+            }
+            Stage::FaceAltShot => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "9-alt-face.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                let mut state = self.selftest_handle();
+                state["frame"] = shot;
+                state["wheel"] = self.marking_state()["wheel"].clone();
+                t.log("face, Alt held", state);
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                t.stage = Stage::HandleDrag;
+            }
+            Stage::HandleDrag => {
+                // Fillet from the ribbon on the edge; its arrow and preview come with the next frames.
+                let obj = t.report["part"].as_str().unwrap_or("").to_string();
+                let picked = self.selftest_click(&obj, false, ctx.pixels_per_point());
+                self.start_command(Op::Fillet);
+                t.log("fillet on an edge", json!({ "picked": picked.map(|p| p.0), "command": self.command.as_ref().map(|c| c.op.title()) }));
+                t.stage = Stage::HandleGrab;
+            }
+            Stage::HandleGrab => {
+                let state = self.selftest_handle();
+                t.log("fillet handle", state.clone());
+                let at = |k: &str| Some(egui::pos2(state["arrow"][k][0].as_f64()? as f32, state["arrow"][k][1].as_f64()? as f32));
+                match (at("tail"), at("tip")) {
+                    (Some(tail), Some(tip)) => {
+                        let grab = tail + (tip - tail) * 0.5;
+                        t.edge_at = Some(grab + (tip - tail).normalized() * 40.0);
+                        let button = |down| egui::Event::PointerButton { pos: grab, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE };
+                        t.inject.events.extend([egui::Event::PointerMoved(grab), button(true)]);
+                        t.stage = Stage::HandleMove;
+                    }
+                    _ => t.stage = Stage::Done,
+                }
+            }
+            Stage::HandleMove => {
+                // 40 points along the arrow, the button still down.
+                if let Some(to) = t.edge_at {
+                    t.inject.events.push(egui::Event::PointerMoved(to));
+                }
+                t.stage = Stage::HandleMoved;
+            }
+            Stage::HandleMoved => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "10-fillet-drag.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                let mut state = self.selftest_handle();
+                state["frame"] = shot;
+                state["size"] = json!(self.command.as_ref().map(|c| c.amount()));
+                t.log("dragged along the arrow", state);
+                if let Some(to) = t.edge_at {
+                    t.inject.events.push(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                }
+                t.stage = Stage::HandleDone;
+            }
+            Stage::HandleDone => {
+                let mut state = self.selftest_handle();
+                state["size"] = json!(self.command.as_ref().map(|c| c.amount()));
+                t.log("let go", state);
+                t.inject.focus = false;
+                self.command = None;
                 t.stage = Stage::Done;
             }
             Stage::Done => {

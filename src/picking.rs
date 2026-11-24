@@ -18,6 +18,8 @@ pub struct EdgeInfo {
     /// Its middle, and the direction out of the corner there (zero for a lone edge).
     pub mid: Vec3,
     pub out: Vec3,
+    /// The corner sticks out (a box's edge); false where it goes in (the inside of an L).
+    pub convex: bool,
 }
 
 /// A B-rep vertex of an object, in document coordinates.
@@ -61,7 +63,40 @@ pub fn parse_edges(v: &Value) -> Vec<EdgeInfo> {
                         points: e["points"].as_array()?.iter().filter_map(vec3).collect(),
                         mid: vec3(&e["mid"])?,
                         out: vec3(&e["out"])?,
+                        convex: e["convex"].as_bool().unwrap_or(true),
                     })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Triangulated faces in document coordinates: what a fillet or chamfer would add, as the
+/// worker's `fillet_preview` gives them.
+#[derive(Clone, Debug)]
+pub struct Patch {
+    pub points: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    pub border: Vec<[u32; 2]>,
+}
+
+pub fn parse_patches(v: &Value) -> Vec<Patch> {
+    v["faces"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| {
+                    let points: Vec<Vec3> = f["points"].as_array()?.iter().filter_map(vec3).collect();
+                    let n = points.len() as u64;
+                    let triangles: Vec<[u32; 3]> = f["triangles"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|t| {
+                            let c = [t[0].as_u64()?, t[1].as_u64()?, t[2].as_u64()?];
+                            c.iter().all(|&i| i < n).then(|| c.map(|i| i as u32))
+                        })
+                        .collect();
+                    Some(Patch { border: border(&triangles), points, triangles })
                 })
                 .collect()
         })
@@ -226,6 +261,28 @@ pub fn paint_vertex(painter: &egui::Painter, v: &VertexInfo, project: &dyn Fn(Ve
     }
 }
 
+/// The faces a fillet or chamfer would make, translucent with their outline.
+pub fn paint_patch(painter: &egui::Painter, p: &Patch, project: &dyn Fn(Vec3) -> Option<Pos2>) {
+    let (fill, line) = (Color32::from_rgba_unmultiplied(40, 130, 235, 90), Color32::from_rgb(30, 110, 220));
+    let at: Vec<Option<Pos2>> = p.points.iter().map(|&q| project(q)).collect();
+    let mut mesh = egui::epaint::Mesh::default();
+    for t in &p.triangles {
+        if let [Some(a), Some(b), Some(c)] = t.map(|i| at[i as usize]) {
+            let i = mesh.vertices.len() as u32;
+            for q in [a, b, c] {
+                mesh.colored_vertex(q, fill);
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    for s in &p.border {
+        if let [Some(a), Some(b)] = s.map(|i| at[i as usize]) {
+            painter.line_segment([a, b], Stroke::new(1.5, line));
+        }
+    }
+}
+
 /// The solid a push or pull adds (blue) or cuts (red): the face moved `distance` along its
 /// normal, its border at both ends and the walls between.
 pub fn paint_extrusion(painter: &egui::Painter, f: &FaceInfo, distance: f32, project: &dyn Fn(Vec3) -> Option<Pos2>) {
@@ -292,9 +349,17 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_parses_with_its_outline() {
+        let p = parse_patches(&json!({ "faces": [{ "points": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], "triangles": [[0, 1, 2], [0, 2, 3]] }] }));
+        assert_eq!((p.len(), p[0].triangles.len(), p[0].border.len()), (1, 2, 4));
+        let e = parse_edges(&json!({ "edges": [{ "i": 1, "faces": [0, 1], "points": [[0, 0, 0], [0, 0, 1]], "mid": [0, 0, 0.5], "out": [1, 0, 0], "convex": false }] }));
+        assert!(!e[0].convex);
+    }
+
+    #[test]
     fn the_nearest_edge_within_reach_is_picked() {
         let project = |p: Vec3| Some(pos2(p.x, p.y));
-        let edge = |i, a: [f32; 2], b: [f32; 2]| EdgeInfo { index: i, faces: vec![], points: vec![Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)], mid: Vec3::ZERO, out: Vec3::ZERO };
+        let edge = |i, a: [f32; 2], b: [f32; 2]| EdgeInfo { index: i, faces: vec![], points: vec![Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)], mid: Vec3::ZERO, out: Vec3::ZERO, convex: true };
         let edges = [edge(1, [0.0, 0.0], [100.0, 0.0]), edge(2, [0.0, 10.0], [100.0, 10.0])];
         assert_eq!(nearest_edge(&edges, |_| true, &project, pos2(50.0, 3.0), 6.0).map(|e| e.index), Some(1));
         assert_eq!(nearest_edge(&edges, |_| true, &project, pos2(50.0, 7.0), 6.0).map(|e| e.index), Some(2));

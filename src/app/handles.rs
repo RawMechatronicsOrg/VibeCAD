@@ -1,8 +1,9 @@
 //! Edges, corners and drag handles in the view: hovering and picking B-rep edges and vertices,
-//! the arrow that pushes or pulls a face (with a preview of what it adds or cuts) and the one
-//! that sets a fillet's radius, as in the big CAD tools, and the marking menu: a wheel of the
-//! commands for what is picked, held open with Alt. The geometry comes from the worker on
-//! demand (`edges`, `face`) and is kept until the model changes.
+//! the arrow that pushes or pulls a face (shown while Alt is held, with a preview of what it
+//! adds or cuts) and the one that sets a fillet's radius (with the round it would make), as in
+//! the big CAD tools, and the marking menu: a wheel of the commands for what is picked, held
+//! open with Alt. The geometry comes from the worker on demand (`edges`, `face`,
+//! `fillet_preview`) and is kept until the model changes.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{App, Pending, Selection};
 use crate::modelling::{self, Op};
-use crate::picking::{self, EdgeInfo, FaceInfo, VertexInfo};
+use crate::picking::{self, EdgeInfo, FaceInfo, Patch, VertexInfo};
 
 /// How near the cursor an edge is picked, in points; a corner, which wins over its edges.
 const EDGE_REACH: f32 = 7.0;
@@ -52,6 +53,10 @@ pub(super) struct Gizmos {
     wheel: Option<Wheel>,
     alt: bool,
     size: Option<SizeBox>,
+    /// The fillet or chamfer as the worker last previewed it (the request it answered, and the
+    /// faces it would add, or None when FreeCAD could not make it), and the request on its way.
+    preview: Option<(Value, Option<Vec<Patch>>)>,
+    preview_asked: Option<Value>,
 }
 
 /// The marking menu on screen.
@@ -76,6 +81,8 @@ impl Gizmos {
     pub(super) fn clear(&mut self) {
         self.edges.clear();
         self.vertices.clear();
+        self.preview = None;
+        self.preview_asked = None;
         self.hover_vertex = None;
         self.asked_edges.clear();
         self.face = None;
@@ -123,13 +130,29 @@ impl App {
         }
     }
 
+    /// What the fillet or chamfer being set up would add, or None when FreeCAD cannot make it.
+    pub(super) fn on_preview(&mut self, generation: u64, args: Value, v: Option<&Value>) {
+        if generation == self.gizmos.generation {
+            self.gizmos.preview_asked = None;
+            self.gizmos.preview = Some((args, v.map(picking::parse_patches)));
+        }
+    }
+
     /// A request for geometry failed (a shape without faces, say): stop asking for it.
     pub(super) fn on_geometry_error(&mut self, kind: &Pending) {
-        if let Pending::Edges(obj, g) = kind
-            && *g == self.gizmos.generation
-        {
-            self.gizmos.edges.insert(obj.clone(), Vec::new());
+        match kind {
+            Pending::Edges(obj, g) if *g == self.gizmos.generation => {
+                self.gizmos.edges.insert(obj.clone(), Vec::new());
+            }
+            Pending::FilletPreview(g, args) => self.on_preview(*g, args.clone(), None),
+            _ => {}
         }
+    }
+
+    /// The `fillet` request the open Fillet or Chamfer would send now, which its preview shows.
+    fn fillet_wanted(&self) -> Option<Value> {
+        let c = self.command.as_ref().filter(|c| matches!(c.op, Op::Fillet | Op::Chamfer))?;
+        c.request(None).ok().filter(|(cmd, _)| *cmd == "fillet").map(|(_, args)| args)
     }
 
     /// The face whose handle or preview is wanted: the extrude's, else a selected face.
@@ -160,6 +183,15 @@ impl App {
         for obj in objs {
             self.ask_edges(&obj);
         }
+        // One preview on its way at a time: while the handle is dragged, the next one asks for
+        // the size it has reached by then.
+        if let Some(args) = self.fillet_wanted()
+            && self.gizmos.preview.as_ref().is_none_or(|(a, _)| *a != args)
+            && self.gizmos.preview_asked.is_none()
+        {
+            self.request("fillet_preview", args.clone(), Pending::FilletPreview(self.gizmos.generation, args.clone()));
+            self.gizmos.preview_asked = Some(args);
+        }
     }
 
     pub(super) fn ask_edges(&mut self, obj: &str) {
@@ -180,11 +212,18 @@ impl App {
             Some(c) if matches!(c.op, Op::Fillet | Op::Chamfer) => {
                 let (obj, picked) = c.picked_edges()?;
                 let e = self.gizmos.edges.get(obj)?.iter().find(|e| picked.contains(&e.index) && e.out.length() > 0.5)?;
-                // Stands on the edge: the radius is in its label, the drag measures from there.
-                Some(Handle { base: e.mid, dir: e.out, value: c.amount(), starts_extrude: false, positive: true })
+                // Stands on the edge and points where the round or the bevel goes: into the part
+                // at an edge that sticks out, out of it at an inside corner. Dragging along it
+                // makes the size larger; the radius is in its label.
+                let dir = if e.convex { -e.out } else { e.out };
+                Some(Handle { base: e.mid, dir, value: c.amount(), starts_extrude: false, positive: true })
             }
             Some(_) => None,
             None => {
+                // Push-pull is offered while Alt is held, as the marking menu is for an edge.
+                if !self.ctx.input(|i| i.modifiers.alt) {
+                    return None;
+                }
                 let (obj, sub) = self.wanted_face()?;
                 let f = planar_face(&obj, &sub)?;
                 Some(Handle { base: f.center, dir: f.normal, value: 0.0, starts_extrude: true, positive: false })
@@ -410,11 +449,28 @@ impl App {
         {
             picking::paint_extrusion(painter, f, c.amount() as f32, &project);
         }
+        // The fillet or chamfer as it would come out, for the size last previewed: while the
+        // handle is dragged it follows a step behind.
+        let wanted = self.fillet_wanted();
+        let mut fails = false;
+        if let (Some(want), Some((args, faces))) = (&wanted, &self.gizmos.preview)
+            && args["obj"] == want["obj"]
+            && args["chamfer"] == want["chamfer"]
+        {
+            for p in faces.iter().flatten() {
+                picking::paint_patch(painter, p, &project);
+            }
+            fails = faces.is_none() && args == want;
+        }
         if let Some(h) = self.handle()
             && let Some((tail, tip)) = picking::arrow(h.base, h.dir, &project, ARROW)
         {
             let near = painter.ctx().pointer_hover_pos().is_some_and(|p| picking::segment_distance(p, tail, tip) <= GRAB);
-            let text = if h.starts_extrude { "drag to extrude".to_string() } else { format!("{} mm", trim(h.value)) };
+            let text = match (h.starts_extrude, fails) {
+                (true, _) => "drag to extrude".to_string(),
+                (false, false) => format!("{} mm", trim(h.value)),
+                (false, true) => format!("{} mm: too large", trim(h.value)),
+            };
             picking::paint_arrow(painter, tail, tip, near || self.gizmos.drag.is_some(), &text);
         }
         self.marking_menu(painter.ctx(), rect);
@@ -441,13 +497,16 @@ impl App {
             // Over the view itself, not over a panel floating on it.
             && let Some(at) = pointer.filter(|p| view.contains(*p) && ctx.layer_id_at(*p).is_none_or(|l| l.order == egui::Order::Background))
             && let Some(sel) = &self.selection
+            // Nothing for a face (Alt shows its push-pull arrow instead), a corner or a part yet.
+            && let choices = modelling::marking_choices(sel.sub.as_deref())
+            && !choices.is_empty()
         {
             let label = self.tree.nodes.get(&sel.obj).map_or(sel.obj.as_str(), |n| n.label.as_str());
             let what = match &sel.sub {
                 Some(sub) => format!("{label}.{sub}"),
                 None => label.to_string(),
             };
-            self.gizmos.wheel = Some(Wheel { center: at, choices: modelling::marking_choices(sel.sub.as_deref()), what });
+            self.gizmos.wheel = Some(Wheel { center: at, choices, what });
             self.gizmos.size = None;
         }
         let Some(w) = &self.gizmos.wheel else { return };
@@ -571,6 +630,17 @@ impl App {
             }
         }
         None
+    }
+
+    /// The handle shown now, where its arrow is on screen, and the fillet preview.
+    pub(super) fn selftest_handle(&self) -> Value {
+        let arrow = self.project().and_then(|project| {
+            let h = self.handle()?;
+            let (tail, tip) = picking::arrow(h.base, h.dir, &project, ARROW)?;
+            Some(json!({ "extrude": h.starts_extrude, "value": h.value, "tail": [tail.x, tail.y], "tip": [tip.x, tip.y] }))
+        });
+        let preview = self.gizmos.preview.as_ref().map(|(args, faces)| json!({ "size": args["size"], "faces": faces.as_ref().map(Vec::len) }));
+        json!({ "arrow": arrow, "preview": preview })
     }
 
     /// The marking menu and its size box as they stand.

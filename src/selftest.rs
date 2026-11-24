@@ -38,6 +38,17 @@ pub enum Stage {
     SizeType,
     Filleted,
     FilletUndo,
+    /// A flat face picked: its push-pull arrow, without Alt and with it held.
+    FaceAlt,
+    FaceAltCheck,
+    FaceAltShot,
+    /// Fillet on an edge: its arrow pressed and dragged along by the pointer, the preview
+    /// following, then let go.
+    HandleDrag,
+    HandleGrab,
+    HandleMove,
+    HandleMoved,
+    HandleDone,
     Done,
 }
 
