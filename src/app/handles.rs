@@ -53,8 +53,9 @@ pub(super) struct Gizmos {
     wheel: Option<Wheel>,
     alt: bool,
     size: Option<SizeBox>,
-    /// The fillet or chamfer as the worker last previewed it (the request it answered, and the
-    /// faces it would add, or None when FreeCAD could not make it), and the request on its way.
+    /// What the open command would make, as the worker last previewed it (the request it
+    /// answered, {"cmd", "args"}, and the faces it would add or cut, or None when FreeCAD could
+    /// not make it), and the request on its way.
     preview: Option<(Value, Option<Vec<Patch>>)>,
     preview_asked: Option<Value>,
     /// Where the push-pull arrow stands on the face (its object and name, a point on it): the
@@ -153,15 +154,25 @@ impl App {
             Pending::Edges(obj, g) if *g == self.gizmos.generation => {
                 self.gizmos.edges.insert(obj.clone(), Vec::new());
             }
-            Pending::FilletPreview(g, args) => self.on_preview(*g, args.clone(), None),
+            Pending::Preview(g, args) => self.on_preview(*g, args.clone(), None),
             _ => {}
         }
     }
 
-    /// The `fillet` request the open Fillet or Chamfer would send now, which its preview shows.
-    fn fillet_wanted(&self) -> Option<Value> {
-        let c = self.command.as_ref().filter(|c| matches!(c.op, Op::Fillet | Op::Chamfer))?;
-        c.request(None).ok().filter(|(cmd, _)| *cmd == "fillet").map(|(_, args)| args)
+    /// The preview of what the open command would make now, as {"cmd", "args"} for the worker:
+    /// `fillet_preview` for a fillet or chamfer; the command itself with "preview" (a dry run
+    /// that answers the faces it would add or cut) for a revolve, sweep, loft or primitive.
+    fn preview_wanted(&self) -> Option<Value> {
+        let c = self.command.as_ref()?;
+        let (cmd, mut args) = c.request(self.selection.as_ref().map(|s| s.obj.as_str())).ok()?;
+        match cmd {
+            "fillet" => Some(json!({ "cmd": "fillet_preview", "args": args })),
+            "revolve" | "loft" | "sweep" | "primitive" => {
+                args["preview"] = json!(true);
+                Some(json!({ "cmd": cmd, "args": args }))
+            }
+            _ => None,
+        }
     }
 
     /// The face whose handle or preview is wanted: the extrude's, else a selected face.
@@ -189,7 +200,7 @@ impl App {
         let edge_or_corner = |x: &str| x.starts_with("Edge") || x.starts_with("Vertex");
         objs.extend(self.selection.as_ref().filter(|s| s.sub.as_deref().is_some_and(edge_or_corner)).map(|s| s.obj.clone()));
         objs.extend(self.command.as_ref().and_then(|c| c.picked_edges()).map(|(o, _)| o.to_string()));
-        if self.command.as_ref().is_some_and(|c| c.wants_sketches()) {
+        if self.command.as_ref().is_none_or(|c| c.wants_sketches()) {
             objs.extend(self.shown_sketches());
         }
         for obj in objs {
@@ -197,12 +208,13 @@ impl App {
         }
         // One preview on its way at a time: while the handle is dragged, the next one asks for
         // the size it has reached by then.
-        if let Some(args) = self.fillet_wanted()
-            && self.gizmos.preview.as_ref().is_none_or(|(a, _)| *a != args)
+        if let Some(want) = self.preview_wanted()
+            && self.gizmos.preview.as_ref().is_none_or(|(a, _)| *a != want)
             && self.gizmos.preview_asked.is_none()
+            && let Some(cmd) = ["fillet_preview", "revolve", "loft", "sweep", "primitive"].into_iter().find(|c| want["cmd"] == *c)
         {
-            self.request("fillet_preview", args.clone(), Pending::FilletPreview(self.gizmos.generation, args.clone()));
-            self.gizmos.preview_asked = Some(args);
+            self.request(cmd, want["args"].clone(), Pending::Preview(self.gizmos.generation, want.clone()));
+            self.gizmos.preview_asked = Some(want);
         }
     }
 
@@ -376,10 +388,11 @@ impl App {
         scene.by_obj.keys().filter(|o| self.tree.nodes.get(*o).is_some_and(|n| n.kind == super::SKETCH)).cloned().collect()
     }
 
-    /// The line of a shown sketch within reach of `pos`, when the open command takes sketches
-    /// (a profile, sections, a path) or their lines (an axis).
+    /// The line of a shown sketch within reach of `pos`, with no command open (a click selects
+    /// it, and the marking menu then offers what is made from sketches) or when the open command
+    /// takes sketches (a profile, sections, a path) or their lines (an axis).
     fn sketch_line_near(&self, pos: Pos2) -> Option<(String, u32)> {
-        if !self.command.as_ref().is_some_and(|c| c.wants_sketches()) {
+        if !self.command.as_ref().is_none_or(|c| c.wants_sketches()) {
             return None;
         }
         let project = self.project()?;
@@ -533,18 +546,20 @@ impl App {
         {
             picking::paint_extrusion(painter, f, c.amount() as f32, &project);
         }
-        // The fillet or chamfer as it would come out, for the size last previewed: while the
-        // handle is dragged it follows a step behind.
-        let wanted = self.fillet_wanted();
+        // What the command would make, as last previewed: while a handle is dragged or a number
+        // typed it follows a step behind. A fillet's preview stays while it is on the same
+        // object; the others while the command is the same.
+        let wanted = self.preview_wanted();
         let mut fails = false;
-        if let (Some(want), Some((args, faces))) = (&wanted, &self.gizmos.preview)
-            && args["obj"] == want["obj"]
-            && args["chamfer"] == want["chamfer"]
+        if let (Some(want), Some((asked, faces))) = (&wanted, &self.gizmos.preview)
+            && asked["cmd"] == want["cmd"]
+            && (want["cmd"] != "fillet_preview" || (asked["args"]["obj"] == want["args"]["obj"] && asked["args"]["chamfer"] == want["args"]["chamfer"]))
         {
+            let cut = self.command.as_ref().is_some_and(|c| c.cuts());
             for p in faces.iter().flatten() {
-                picking::paint_patch(painter, p, &project);
+                picking::paint_patch(painter, p, &project, cut);
             }
-            fails = faces.is_none() && args == want;
+            fails = faces.is_none() && asked == want;
         }
         if let Some(h) = self.handle()
             && let Some((tail, tip)) = picking::arrow(h.base, h.dir, &project, ARROW)
@@ -580,16 +595,12 @@ impl App {
             && !ctx.egui_wants_keyboard_input()
             // Over the view itself, not over a panel floating on it.
             && let Some(at) = pointer.filter(|p| view.contains(*p) && ctx.layer_id_at(*p).is_none_or(|l| l.order == egui::Order::Background))
-            && let Some(sel) = &self.selection
             // Nothing for a face (Alt shows its push-pull arrow instead), a corner or a part yet.
-            && let choices = modelling::marking_choices(sel.sub.as_deref())
+            && let picked = self.selection.as_ref().map(|s| self.pick_of(&s.obj, s.sub.as_deref()))
+            && let choices = modelling::marking_choices(picked.as_ref())
             && !choices.is_empty()
         {
-            let label = self.tree.nodes.get(&sel.obj).map_or(sel.obj.as_str(), |n| n.label.as_str());
-            let what = match &sel.sub {
-                Some(sub) => format!("{label}.{sub}"),
-                None => label.to_string(),
-            };
+            let what = picked.map_or_else(|| "New solid at the origin".to_string(), |p| p.text);
             self.gizmos.wheel = Some(Wheel { center: at, choices, what });
             self.gizmos.size = None;
         }
@@ -614,7 +625,7 @@ impl App {
     /// and the box for its size opens where the wheel was.
     pub(super) fn marking_pick(&mut self, op: Op, at: Pos2) {
         self.start_command(op);
-        if let Some(c) = self.command.as_ref().filter(|c| c.op == op) {
+        if let Some(c) = self.command.as_ref().filter(|c| c.op == op && op.has_amount()) {
             self.gizmos.size = Some(SizeBox { at, op, text: trim(c.amount()), focus: true, dragged: false, ok: None });
         }
     }
@@ -645,7 +656,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("{} {}", b.op.title(), b.op.amount_name().to_lowercase())).small().weak());
                     let r = ui.add(egui::TextEdit::singleline(&mut b.text).id(id).desired_width(70.0));
-                    ui.label("mm");
+                    ui.label(b.op.amount_unit());
                     let ok = ui.button("OK").on_hover_text("Make it, as Enter does");
                     b.ok = Some(ok.rect);
                     if ok.clicked() {
@@ -747,7 +758,7 @@ impl App {
             let (tail, tip) = picking::arrow(h.base, h.dir, &project, ARROW)?;
             Some(json!({ "extrude": h.starts_extrude, "value": h.value, "tail": [tail.x, tail.y], "tip": [tip.x, tip.y] }))
         });
-        let preview = self.gizmos.preview.as_ref().map(|(args, faces)| json!({ "size": args["size"], "faces": faces.as_ref().map(Vec::len) }));
+        let preview = self.gizmos.preview.as_ref().map(|(args, faces)| json!({ "size": args["args"]["size"], "cmd": args["cmd"], "faces": faces.as_ref().map(Vec::len) }));
         let anchor = self.gizmos.anchor.as_ref().map(|a| a.2.to_array());
         json!({ "arrow": arrow, "preview": preview, "anchor": anchor })
     }

@@ -301,10 +301,15 @@ pub fn paint_vertex(painter: &egui::Painter, v: &VertexInfo, project: &dyn Fn(Ve
     }
 }
 
-/// The faces a fillet or chamfer would make: a faint tint, so the part shows through and the
-/// outline says where the cut goes.
-pub fn paint_patch(painter: &egui::Painter, p: &Patch, project: &dyn Fn(Vec3) -> Option<Pos2>) {
-    let (fill, line) = (Color32::from_rgba_unmultiplied(40, 130, 235, 40), Color32::from_rgba_unmultiplied(30, 110, 220, 200));
+/// The faces a fillet or chamfer, or a revolve, sweep, loft or primitive, would make: a faint
+/// tint, so the part shows through and the outline says where it goes; blue, or red for what
+/// is cut away.
+pub fn paint_patch(painter: &egui::Painter, p: &Patch, project: &dyn Fn(Vec3) -> Option<Pos2>, cut: bool) {
+    let (fill, line) = if cut {
+        (Color32::from_rgba_unmultiplied(225, 70, 50, 40), Color32::from_rgba_unmultiplied(200, 50, 40, 200))
+    } else {
+        (Color32::from_rgba_unmultiplied(40, 130, 235, 40), Color32::from_rgba_unmultiplied(30, 110, 220, 200))
+    };
     let at: Vec<Option<Pos2>> = p.points.iter().map(|&q| project(q)).collect();
     let mut mesh = egui::epaint::Mesh::default();
     for t in &p.triangles {

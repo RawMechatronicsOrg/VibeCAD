@@ -194,10 +194,17 @@ opens the document as before.
   goes through its part's body. The sections of a loft are all in one body or all outside. A
   sketch's profiles must be closed, as for Extrude. These stay native and parametric: changing
   the sketch or the angle in the property panel changes the solid.
-- While Revolve, Sweep or Loft waits for a sketch, an axis or a path, a click on a line of a
-  sketch shown in the view picks it (it lights up under the pointer, and wins over the face
-  behind it): the sketch for a profile, a section or a path, the line itself for an axis. A
-  sketch in the tree works too. The profile picked, the axis or path field is next.
+- A click on a line of a sketch shown in the view picks it (it lights up under the pointer, and
+  wins over the face behind it), with no command open or while a command waits for a sketch,
+  an axis or a path: the sketch for a profile, a section or a path, the line itself for an
+  axis. A sketch in the tree works too. In Revolve and Sweep, once the profile is picked the
+  axis or path field is next.
+- Revolve, Sweep, Loft and the primitives show what they would make while their dialog is open:
+  the solid they add as a faint blue tint with its edges, what they cut in red, following each
+  change of a field or a pick (one worker reply behind). The worker makes the real feature in
+  a step it then undoes (the command with `preview`), and sends back that feature's own solid
+  (a Revolution's turned profile, not the whole body); nothing stays in the document or its
+  undo history.
 - Primitives: started on a face of a part they join it (PartDesign additive primitive in its
   body); otherwise they start as a new solid, a `Part` primitive. New solid is attached to the
   face or plane, so it follows when that moves; Join and Cut make the PartDesign feature in the
@@ -266,12 +273,18 @@ centre and outward normal), and are kept until the model changes.
 **Marking menu.** Hold Alt over the view with something picked and no command open: a wheel
 opens around the pointer with the commands for what is picked. Move the pointer towards one to
 light it and let Alt go (or click) to start it; let go in the middle, or press Esc, and nothing
-happens. For an edge the wheel holds Fillet (left) and Chamfer (right). The command starts as
-from the ribbon, with the edge in its dialog and the arrow on the edge, and a box by the pointer
-takes the radius or size. It shows the size the arrow is dragged to, and once the arrow is let
+happens. For an edge the wheel holds Fillet (left) and Chamfer (right); for a sketch (picked in
+the tree, by a click on one of its lines, or as it stays selected after Finish sketch) Extrude
+(left), Revolve (up), Sweep (right) and Loft (down); with nothing picked, or a construction
+plane, Box (left), Cylinder (up), Sphere (right) and Torus (down), at the origin or on the
+plane. The command starts as from the ribbon, with what is picked in its dialog. For an edge
+the arrow stands on the edge, and a box by the pointer takes the radius or size; for Extrude
+the distance, for Revolve the angle (click the axis while the box is open), for a
+primitive its first size (a box's length, a radius); Sweep and Loft open their dialog only. It shows the size the arrow is dragged to, and once the arrow is let
 go the size is selected, so typing replaces it: type it, Enter (or the OK beside it) makes the fillet or chamfer (one undoable step, the
-same `fillet` request as the dialog's OK), Esc closes the command. Over a face Alt shows its
-push-pull arrow instead; over a corner or a whole part it does nothing yet. Alt with Ctrl or
+same `fillet` request as the dialog's OK), Esc closes the command; the other commands make
+their step the same way. Over a face Alt shows its push-pull arrow instead; over a corner or a
+whole part it does nothing yet. Alt with Ctrl or
 Shift, or with a text field being typed in, opens nothing.
 
 Typed numbers apply on Enter or when the field loses focus. Opening another file or closing the
@@ -594,8 +607,9 @@ ways, patterns about an axis and a hole, copies, deletes; revolve in a body and 
 an origin axis and about a sketch's own line, a quarter groove measured by volume; lofts in a
 body, ruled, and through three free sketches; a sweep of a free circle along a sketch line and
 of one in the body along the plate's edge; each primitive new, joined and cut, on a face, on
-origin planes and at the origin, sizes and volumes checked), that refused and failed steps
-leave nothing behind, and undoes each step.
+origin planes and at the origin, sizes and volumes checked; their previews, which leave no step
+and come from the feature's own solid), that refused and failed steps leave nothing behind,
+and undoes each step.
 
 `test_worker.py` gives the worker an empty disk cache, checks the scene stream (boxes first,
 progress in faces, each mesh once, biggest first when nothing was tessellated), that a `tree`
@@ -626,10 +640,13 @@ face, and drags into an extrude, drags a fillet's arrow with the pointer (a cham
 the marking menu starts it) and checks that the size, the preview and the size box follow, types
 3, clicks the box's OK and checks the 3 mm chamfer, starts Box with the top face selected
 (Join, 20 mm) and makes it, starts Revolve with a sketch on XZ selected and clicks the sketch's
-line on the Z axis in the view for the axis, makes the revolution, undoes both, writes frames
-as BMP (`5-edge`, `6-vertex`,
-`7-wheel`, `8-filleted`, `9-alt-face`, `10-fillet-drag`, `11-alt-off-face`, `10-box-dialog`,
-`12-revolve-dialog` are the whole window)
+line on the Z axis in the view for the axis, checks that its preview came, makes the
+revolution, undoes both; then with the sketch selected holds Alt, moves the pointer up to
+Revolve, lets Alt go, clicks the axis, types 180 in the size box and Enter (a half revolution,
+undone), and with nothing selected chooses Box to the left of the wheel and types 15 (a
+`Part::Box` 15 long, undone); writes frames as BMP (`5-edge`, `6-vertex`, `7-wheel`,
+`8-filleted`, `9-alt-face`, `10-fillet-drag`, `11-alt-off-face`, `10-box-dialog`,
+`12-revolve-dialog`, `14-wheel-sketch`, `15-wheel-nothing` are the whole window)
 and `report.json` to `<dir>`, and quits. The report's `load` entry is the timeline of the first
 scene (boxes, first meshes, all meshes, in ms after the request, and the worker's cache hits);
 `perf` gives the GPU memory of the scene, the time to decode and upload it, the objects and
@@ -662,25 +679,28 @@ zoomed view. It also runs on other documents, where the `Pad` steps just report 
 - No sketcher, and a construction plane cannot be put on an edge. Properties of type length,
   angle, number, integer, bool, string, enumeration and placement are editable; others are shown
   as text.
-- Construction planes, picked edges, handles and the extrude, fillet and chamfer previews are
-  drawn over the view without depth, so they show through parts in front of them. The fillet
+- Construction planes, picked edges, handles and the previews (extrude, fillet, chamfer,
+  revolve, sweep, loft, primitives) are drawn over the view without depth, so they show through
+  parts in front of them. The fillet
   preview shows only the faces it adds, and while the arrow is dragged it is one worker reply
   behind.
-- Revolve, sweep and loft have no handle and no preview: the solid shows after OK. A sketch's
+- Revolve, sweep, loft and the primitives have no handle to drag. Their preview is a dry run,
+  which FreeCAD would not do without dropping the steps waiting for redo: right after an undo
+  they show no preview until the next edit (OK still works). On a large body each preview
+  recomputes the new feature, as OK does. A sketch's
   construction lines are not drawn in the view, so the window cannot pick one as an axis (an
   agent can, as `Axis0`, ...); draw the axis as a line of the sketch or pick an edge. Outside a
   body a revolve's axis is an origin axis or an edge only. A Part primitive attached to a face
   of a body is attached to that face of the body's tip, and follows its number if a later
   feature renumbers the faces, as a sketch on a face does. A box stood in a face's middle keeps
-  its corner where it was put when its size changes later. The marking menu does not offer
-  these commands yet.
+  its corner where it was put when its size changes later.
 - Lighting edges under the cursor picks the scene once per resting position; on a scene where
   that takes over 15 ms it is turned off for the session (clicks still pick edges).
 - One element is selected at a time: Shift or Ctrl does not add edges, faces or corners to the
   selection (in Fillet and Chamfer each click adds or removes an edge). No command takes a
   corner yet; a picked corner selects its part for those that take a part.
-- The marking menu has choices for an edge only (Fillet, Chamfer); over a corner or a part Alt
-  does nothing. It opens only with no command open. The self-test drives it with input
+- The marking menu has choices for an edge, a sketch, a construction plane and nothing picked;
+  over a face it shows the push-pull arrow, over a corner or a part Alt does nothing. It opens only with no command open. The self-test drives it with input
   given to egui; a real Alt key on Windows was not pressed in a test (winit leaves the window
   menu alone when the window has none, so Alt alone does not take the focus).
 - The first view of a large assembly takes time: the 158 000-face Orbiter assembly shows its

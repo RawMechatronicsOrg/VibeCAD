@@ -83,9 +83,26 @@ impl Op {
         }
     }
 
-    /// What the number a fillet or chamfer takes is called, in its dialog and by the pointer.
+    /// What the number the size box by the pointer sets is called (see `Command::amount`).
     pub fn amount_name(self) -> &'static str {
-        if self == Op::Chamfer { "Size" } else { "Radius" }
+        match self {
+            Op::Chamfer => "Size",
+            Op::Extrude => "Distance",
+            Op::Revolve => "Angle",
+            Op::Box => "Length",
+            _ => "Radius",
+        }
+    }
+
+    /// The unit of that number, as the size box shows it.
+    pub fn amount_unit(self) -> &'static str {
+        if self == Op::Revolve { "°" } else { "mm" }
+    }
+
+    /// Whether the command has one number a size box by the pointer can set: Loft and Sweep
+    /// have none.
+    pub fn has_amount(self) -> bool {
+        !matches!(self, Op::Loft | Op::Sweep) && (self.primitive().is_some() || matches!(self, Op::Extrude | Op::Revolve | Op::Fillet | Op::Chamfer))
     }
 
     /// Whether the command acts on a whole part, picked first.
@@ -435,8 +452,11 @@ impl Command {
     }
 
     /// A click on an edge or face for a fillet: added, or taken out when it was in. Picks on
-    /// another object start the list again.
+    /// another object start the list again. A sketch's line rounds nothing.
     fn toggle_edge(&mut self, p: Pick) {
+        if p.sketch {
+            return;
+        }
         // A corner rounds nothing: only edges and faces go in the list.
         let Some(sub) = p.sub.as_ref().filter(|s| s.starts_with("Edge") || s.starts_with("Face")) else { return };
         if self.edges.first().is_some_and(|e| e.obj != p.obj) {
@@ -469,13 +489,27 @@ impl Command {
         }
     }
 
-    /// What a drag handle changes: the extrude distance, or the fillet radius / chamfer size.
+    /// What a drag handle or the size box changes: the extrude distance, the fillet radius /
+    /// chamfer size, the revolve's angle, a primitive's first size (a box's length, a radius).
     pub fn amount(&self) -> f64 {
-        self.distance
+        match self.op {
+            Op::Revolve => self.sweep,
+            _ if self.op.primitive().is_some() => self.dims[0],
+            _ => self.distance,
+        }
     }
 
     pub fn amount_mut(&mut self) -> &mut f64 {
-        &mut self.distance
+        match self.op {
+            Op::Revolve => &mut self.sweep,
+            _ if self.op.primitive().is_some() => &mut self.dims[0],
+            _ => &mut self.distance,
+        }
+    }
+
+    /// Whether what it makes is cut from the body: its preview is red, not blue.
+    pub fn cuts(&self) -> bool {
+        if self.op.primitive().is_some() { self.mode == Mode::Cut } else { self.cut }
     }
 
     /// The worker command and its arguments; an error says what is missing.
@@ -718,12 +752,18 @@ fn count(ui: &mut egui::Ui, n: &mut i64) {
 
 // ---- marking menu ------------------------------------------------------------------------
 
-/// The commands the marking menu offers for what is picked, by its kind ("Edge3", "Face2",
-/// "Vertex1", or none for a whole object): one per side of the wheel, the first to the left and
-/// the rest clockwise. Empty: nothing for that kind yet.
-pub fn marking_choices(sub: Option<&str>) -> &'static [Op] {
-    match sub {
-        Some(s) if s.starts_with("Edge") => &[Op::Fillet, Op::Chamfer],
+/// The commands the marking menu offers for what is picked: one per side of the wheel, the
+/// first to the left and the rest clockwise. An edge of a part: Fillet, Chamfer. A sketch (or a
+/// line of it): Extrude, Revolve, Sweep, Loft. Nothing picked, or a construction plane: the
+/// primitives, at the origin or on the plane. Empty: nothing for that yet (a face, whose Alt
+/// shows its push-pull arrow; a corner; a whole part).
+pub fn marking_choices(picked: Option<&Pick>) -> &'static [Op] {
+    const PRIMITIVES: [Op; 4] = [Op::Box, Op::Cylinder, Op::Sphere, Op::Torus];
+    match picked {
+        None => &PRIMITIVES,
+        Some(p) if p.sketch => &[Op::Extrude, Op::Revolve, Op::Sweep, Op::Loft],
+        Some(p) if p.whole && p.sub.is_none() => &PRIMITIVES,
+        Some(p) if p.sub.as_deref().is_some_and(|s| s.starts_with("Edge")) => &[Op::Fillet, Op::Chamfer],
         _ => &[],
     }
 }
@@ -1050,8 +1090,17 @@ mod tests {
 
     #[test]
     fn the_marking_menu_offers_fillet_left_and_chamfer_right_for_an_edge() {
-        assert_eq!(marking_choices(Some("Edge4")), &[Op::Fillet, Op::Chamfer]);
-        assert!(marking_choices(Some("Face2")).is_empty() && marking_choices(Some("Vertex1")).is_empty() && marking_choices(None).is_empty());
+        let on = |sub: Option<&str>, whole: bool, sketch: bool| Pick { obj: "X".into(), sub: sub.map(str::to_string), text: "X".into(), whole, sketch };
+        assert_eq!(marking_choices(Some(&on(Some("Edge4"), false, false))), &[Op::Fillet, Op::Chamfer]);
+        for nothing in [on(Some("Face2"), false, false), on(Some("Vertex1"), false, false), on(None, false, false)] {
+            assert!(marking_choices(Some(&nothing)).is_empty(), "{nothing:?}");
+        }
+        // A sketch, or a line of it: the solids made from sketches, Extrude to the left.
+        assert_eq!(marking_choices(Some(&on(Some("Edge2"), true, true))), &[Op::Extrude, Op::Revolve, Op::Sweep, Op::Loft]);
+        assert_eq!(marking_choices(Some(&on(None, true, true)))[1], Op::Revolve);
+        // Nothing picked, or a construction plane: the primitives.
+        assert_eq!(marking_choices(None), &[Op::Box, Op::Cylinder, Op::Sphere, Op::Torus]);
+        assert_eq!(marking_choices(Some(&on(None, true, false))), marking_choices(None));
         assert_eq!(wheel_choice(vec2(-40.0, 5.0), 2), Some(0), "left");
         assert_eq!(wheel_choice(vec2(40.0, -30.0), 2), Some(1), "right");
         assert_eq!(wheel_choice(vec2(3.0, 4.0), 2), None, "the middle lights nothing");

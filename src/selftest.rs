@@ -73,6 +73,19 @@ pub enum Stage {
     SolidsAxis,
     SolidsAxisShot,
     SolidsRevolved,
+    /// The marking menu on the sketch: Alt held, the pointer moved up to Revolve, Alt let go;
+    /// the axis clicked, 180 typed in the size box, Enter: a half revolution, undone. Then with
+    /// nothing selected: Box to the left, 15 typed: a Part box, undone.
+    WheelSketch,
+    WheelSketchUp,
+    WheelSketchChoose,
+    WheelSketchAxis,
+    WheelSketchTyped,
+    WheelNothing,
+    WheelNothingLeft,
+    WheelNothingChoose,
+    WheelNothingType,
+    WheelNothingTyped,
     Done,
 }
 

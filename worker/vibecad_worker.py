@@ -573,6 +573,38 @@ class Modelling:
         body, feature = faces[o.Name]
         return body, (feature, [sub])
 
+    def _solid_edit(self, title, build, req):
+        """`_model_edit` for these commands: with "preview" a dry run that leaves no trace (no
+        step, no trial state) and answers what the step would add or cut, as "faces" in document
+        coordinates (see `_preview_faces`)."""
+        if req.get("preview"):
+            return self._model_edit(title, build, dry=True, trial=False, describe=self._preview_faces)
+        return self._model_edit(title, build)
+
+    def _preview_faces(self, made):
+        """The solid `made` adds or cuts: a PartDesign feature's own tool shape (`AddSubShape`:
+        the revolved profile, not the whole body), else its shape, each face triangulated in
+        document coordinates as "faces": [{"points", "triangles"}], as `fillet_preview` gives."""
+        shape = made.AddSubShape if "AddSubShape" in made.PropertiesList else None
+        if shape is None or shape.isNull():
+            shape = made.Shape
+        elif made.isDerivedFrom("PartDesign::FeaturePrimitive"):
+            # A primitive keeps its own solid where it was made, before its placement.
+            shape = shape.copy()
+            shape.Placement = made.Placement.multiply(shape.Placement)
+        placed = placed_shape(made)
+        m = placed[1] if placed is not None else FreeCAD.Matrix()
+        tol = self._detail(shape)
+        out = []
+        for f in shape.Faces:
+            try:
+                pts, tris = f.tessellate(tol)
+            except Exception:
+                continue
+            if tris:
+                out.append({"points": [_vec(m.multVec(q)) for q in pts], "triangles": [list(t) for t in tris]})
+        return {"faces": out}
+
     def _cut_needs_body(self, body, cut, o):
         if body is None and cut:
             raise ValueError("%s is in no body: a cut takes material from a body's solid" % o.Label)
@@ -619,12 +651,13 @@ class Modelling:
             f.Reversed = angle < 0
             return f
 
-        return self._model_edit("Groove" if cut else "Revolve", build)
+        return self._solid_edit("Groove" if cut else "Revolve", build, req)
 
     def cmd_loft(self, req):
         """A solid through "sections" in their order: two or more sketches (or flat faces)
         [{"obj"}, {"obj", "sub"}, ...]. "ruled": straight between sections, else smooth;
-        "closed": back from the last to the first; "cut": cut it away."""
+        "closed": back from the last to the first; "cut": cut it away. These four commands
+        take "preview" (see `_solid_edit`)."""
         refs = list(req.get("sections") or [])
         if len(refs) < 2:
             raise ValueError("a loft needs two or more sections")
@@ -653,7 +686,7 @@ class Modelling:
                 loft.Solid = True
             return loft
 
-        return self._model_edit("Loft", build)
+        return self._solid_edit("Loft", build, req)
 
     def cmd_sweep(self, req):
         """Sweep a profile ("obj", a sketch, or with "sub" a flat face) along "path": a sketch
@@ -692,7 +725,7 @@ class Modelling:
             sw.Mode = "Frenet" if req.get("frenet") else "Standard"
             return sw
 
-        return self._model_edit("Sweep", build)
+        return self._solid_edit("Sweep", build, req)
 
     def cmd_primitive(self, req):
         """A box, cylinder, sphere or torus ("kind"), sized by "length", "width", "height",
@@ -764,7 +797,7 @@ class Modelling:
             p.AttachmentOffset = FreeCAD.Placement(at - turn.multVec(foot), turn)
             return p
 
-        return self._model_edit(name, build)
+        return self._solid_edit(name, build, req)
 
     # ---- sketches ------------------------------------------------------------------------
 

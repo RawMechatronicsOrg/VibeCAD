@@ -39,7 +39,7 @@ enum Pending {
     /// The edges of an object, for picking them; asked in the given model generation.
     Edges(String, u64),
     /// What a fillet or chamfer would add, for its `fillet` request, asked in the given generation.
-    FilletPreview(u64, Value),
+    Preview(u64, Value),
     /// A face, for its handle and preview.
     Face(u64),
     /// Saving to this file; it becomes the document's file once saved.
@@ -648,7 +648,7 @@ impl App {
                     }
                     let Some(kind) = self.pending.remove(&r.id) else { continue };
                     match r.result {
-                        Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_) | Pending::FilletPreview(..)) => self.on_geometry_error(&kind),
+                        Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_) | Pending::Preview(..)) => self.on_geometry_error(&kind),
                         Err(e) => {
                             if let Pending::ScanMask { obj, file } = &kind {
                                 self.scan_mask_done(obj, file.as_deref());
@@ -722,7 +722,7 @@ impl App {
                 }
                 Pending::Edges(_, g) => self.on_edges(g, &v),
                 Pending::Face(g) => self.on_face(g, &v),
-                Pending::FilletPreview(g, args) => self.on_preview(g, args, Some(&v)),
+                Pending::Preview(g, args) => self.on_preview(g, args, Some(&v)),
                 Pending::Create => {
                     // The command did its step: close its dialog and select what it made.
                     self.command = None;
@@ -2224,11 +2224,12 @@ impl App {
                 t.stage = if picked.is_some() { Stage::SolidsAxisShot } else { Stage::Done };
             }
             Stage::SolidsAxisShot => {
+                // The preview (the worker's dry run) has come once the stage starts: nothing is busy.
                 let Some(shot) = self.window_shot(ctx, &mut t, "12-revolve-dialog.bmp") else {
                     self.selftest = Some(t);
                     return;
                 };
-                t.log("revolve dialog", json!({ "window": shot }));
+                t.log("revolve dialog", json!({ "window": shot, "preview": self.selftest_handle()["preview"] }));
                 self.run_command();
                 t.stage = Stage::SolidsRevolved;
             }
@@ -2239,6 +2240,109 @@ impl App {
                 let shot = self.capture(&t, "13-revolved.bmp");
                 t.log("revolve made", json!({ "made": made, "type": kind, "bbox": bbox, "dialog_open": self.command.is_some(), "error": self.error, "frame": shot }));
                 if kind.as_deref() == Some("PartDesign::Revolution") {
+                    self.undo(false);
+                }
+                t.stage = Stage::WheelSketch;
+            }
+            Stage::WheelSketch => {
+                // The sketch selected, Alt held with the pointer in the middle of the view.
+                self.select(Some(Selection { obj: "Turned".into(), sub: None, face_id: 0 }));
+                let at = self.view_rect.map_or(egui::pos2(400.0, 300.0), |r| r.center());
+                t.edge_at = Some(at);
+                t.inject.events.extend([egui::Event::PointerMoved(at), egui::Event::ModifiersChanged(Modifiers::ALT)]);
+                t.inject.focus = true;
+                t.stage = Stage::WheelSketchUp;
+            }
+            Stage::WheelSketchUp => {
+                t.log("Alt held on the sketch", self.marking_state());
+                if let Some(at) = t.edge_at {
+                    t.inject.events.push(egui::Event::PointerMoved(at - egui::vec2(4.0, 60.0)));
+                }
+                t.stage = Stage::WheelSketchChoose;
+            }
+            Stage::WheelSketchChoose => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "14-wheel-sketch.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                let mut state = self.marking_state();
+                state["frame"] = json!(shot);
+                t.log("pointer moved up", state);
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                t.stage = Stage::WheelSketchAxis;
+            }
+            Stage::WheelSketchAxis => {
+                let mut state = self.marking_state();
+                state["command"] = json!(self.command.as_ref().map(|c| c.op.title()));
+                let picked = self.selftest_click_line("Turned", |p| p.x.abs() < 1e-3 && p.y.abs() < 1e-3, ctx.pixels_per_point());
+                if picked.is_none() && t.frames_idle < 60 {
+                    self.selftest = Some(t);
+                    return;
+                }
+                state["axis"] = json!(picked);
+                t.log("Alt let go, axis clicked", state);
+                let key = |down| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
+                t.inject.events.extend([egui::Event::Text("180".into()), key(true), key(false)]);
+                t.stage = Stage::WheelSketchTyped;
+            }
+            Stage::WheelSketchTyped => {
+                let made = self.selection.as_ref().map(|s| s.obj.clone());
+                let kind = made.as_ref().and_then(|m| self.tree.nodes.get(m)).map(|n| n.kind.clone());
+                let angle = self.props.as_ref().and_then(|p| p["props"].as_array()?.iter().find(|q| q["name"] == "Angle").map(|q| q["text"].clone()));
+                if kind.is_some() && angle.is_none() && t.frames_idle < 30 {
+                    self.selftest = Some(t); // the properties of what was made are on their way
+                    return;
+                }
+                t.log("180 typed, Enter", json!({ "made": made, "type": kind, "angle": angle, "dialog_open": self.command.is_some(), "error": self.error }));
+                if kind.as_deref() == Some("PartDesign::Revolution") {
+                    self.undo(false);
+                }
+                t.stage = Stage::WheelNothing;
+            }
+            Stage::WheelNothing => {
+                self.select(None);
+                let at = self.view_rect.map_or(egui::pos2(400.0, 300.0), |r| r.center());
+                t.edge_at = Some(at);
+                t.inject.events.extend([egui::Event::ModifiersChanged(Modifiers::NONE), egui::Event::PointerMoved(at), egui::Event::ModifiersChanged(Modifiers::ALT)]);
+                t.stage = Stage::WheelNothingLeft;
+            }
+            Stage::WheelNothingLeft => {
+                t.log("Alt held, nothing selected", self.marking_state());
+                if let Some(at) = t.edge_at {
+                    t.inject.events.push(egui::Event::PointerMoved(at - egui::vec2(60.0, 4.0)));
+                }
+                t.stage = Stage::WheelNothingChoose;
+            }
+            Stage::WheelNothingChoose => {
+                let Some(shot) = self.window_shot(ctx, &mut t, "15-wheel-nothing.bmp") else {
+                    self.selftest = Some(t);
+                    return;
+                };
+                let mut state = self.marking_state();
+                state["frame"] = json!(shot);
+                t.log("pointer moved left", state);
+                t.inject.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+                t.stage = Stage::WheelNothingType;
+            }
+            Stage::WheelNothingType => {
+                let mut state = self.marking_state();
+                state["command"] = json!(self.command.as_ref().map(|c| c.op.title()));
+                t.log("Alt let go", state);
+                let key = |down| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
+                t.inject.events.extend([egui::Event::Text("15".into()), key(true), key(false)]);
+                t.stage = Stage::WheelNothingTyped;
+            }
+            Stage::WheelNothingTyped => {
+                let made = self.selection.as_ref().map(|s| s.obj.clone());
+                let kind = made.as_ref().and_then(|m| self.tree.nodes.get(m)).map(|n| n.kind.clone());
+                let length = self.props.as_ref().and_then(|p| p["props"].as_array()?.iter().find(|q| q["name"] == "Length").map(|q| q["text"].clone()));
+                if kind.is_some() && length.is_none() && t.frames_idle < 30 {
+                    self.selftest = Some(t);
+                    return;
+                }
+                t.log("15 typed, Enter", json!({ "made": made, "type": kind, "length": length, "dialog_open": self.command.is_some(), "error": self.error }));
+                t.inject.focus = false;
+                if kind.as_deref() == Some("Part::Box") {
                     self.undo(false);
                 }
                 t.stage = Stage::Done;

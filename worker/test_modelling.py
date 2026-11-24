@@ -494,11 +494,47 @@ def test_primitives(s):
     print("primitives: box at the origin, cylinder on a face, box joined, cylinder cut, sphere, torus, refusals")
 
 
+def preview_box(r):
+    """The box round a preview's faces."""
+    pts = [q for f in r["faces"] for q in f["points"]]
+    return [min(q[i] for q in pts) for i in range(3)] + [max(q[i] for q in pts) for i in range(3)]
+
+
+def test_previews(s):
+    # In the body: the revolve's own solid (a cylinder of radius 30), not the whole body.
+    sk = sketch(s, {"base": "XZ"}, rect(0, 0, 30, 10), context="Pocket")
+    before = s.tree()
+    r = s.call("revolve", obj=sk, axis={"base": "Z"}, preview=True)
+    after = s.tree()
+    assert after["undo"] == before["undo"] and sorted(after["by_name"]) == sorted(before["by_name"]), "a preview is no step"
+    assert "state_after" not in r and "trial" not in r and len(r["faces"]) >= 3, sorted(r)
+    assert close(preview_box(r), [-30, -30, 0, 30, 30, 10], 0.5), preview_box(r)
+    # A groove: what it cuts, a quarter ring.
+    sk2 = sketch(s, {"base": "XZ"}, rect(10, 2, 20, 6), context="Pocket")
+    box = preview_box(s.call("revolve", obj=sk2, axis={"base": "Z"}, angle=90.0, cut=True, preview=True))
+    assert abs(box[2] - 2) < 1e-6 and abs(box[5] - 6) < 1e-6 and max(abs(x) for x in box[:2] + box[3:5]) <= 20 + 1e-6, box
+    # A box joined on the plate's top: 20 mm about the face's middle.
+    r = s.call("primitive", kind="box", length=20, width=20, height=20, plane={"obj": "Pocket", "sub": "Face5"}, mode="join", preview=True)
+    assert close(preview_box(r), [30, 15, 6, 50, 35, 26], 1e-3), preview_box(r)
+    # Free: the Part object's shape, a loft and a sweep.
+    a = sketch(s, free_plane(s, "XY", 100.0), rect(0, 0, 10, 10))
+    b = sketch(s, free_plane(s, "XY", 110.0), {"type": "circle", "center": [5, 5], "radius": 3})
+    box = preview_box(s.call("loft", sections=[{"obj": a}, {"obj": b}], preview=True))
+    assert abs(box[2] - 100) < 1e-6 and abs(box[5] - 110) < 1e-6, box
+    undo = s.tree()["undo"]
+    s.call("undo")
+    assert "redo" in s.fails("loft", sections=[{"obj": a}, {"obj": "Sketch"}], preview=True), "no preview over redo"
+    s.call("redo")
+    assert s.tree()["undo"] == undo
+    s.undo_all()
+    print("previews: revolve in the body (its own solid), a groove, a joined box, a free loft; none over redo")
+
+
 def main(args):
     path = args[0] if args else PLATE
     s = Session(path)
     for test in (test_plane, test_extrude, test_fillet, test_mirror, test_patterns, test_copy_delete,
-                 test_revolve, test_loft, test_sweep, test_primitives):
+                 test_revolve, test_loft, test_sweep, test_primitives, test_previews):
         test(s)
         assert s.tree()["undo"] == s.base_undo
     s.cl.close()
