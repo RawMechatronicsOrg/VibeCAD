@@ -645,13 +645,6 @@ fn paint_fold(p: &egui::Painter, r: Rect, open: bool, c: Color32) {
     p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
 }
 
-/// A house outline: back to the home view.
-fn paint_home(p: &egui::Painter, r: Rect, c: Color32) {
-    let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
-    let s = Stroke::new(1.5, c);
-    p.add(egui::Shape::closed_line(vec![at(0.5, 0.1), at(0.9, 0.5), at(0.78, 0.5), at(0.78, 0.9), at(0.22, 0.9), at(0.22, 0.5), at(0.1, 0.5)], s));
-}
-
 /// A translucent panel floating over the 3D view. It is an egui window without a title bar:
 /// - drag its header to move it (kept inside `bounds`), double-click the header to put it back;
 /// - click the triangle or the title to fold it to its header;
@@ -783,7 +776,7 @@ pub fn look_from(cam: &mut Camera, dir: Vec3) {
 
 /// How much of each cube edge is cut off, as a fraction of the half side: the chamfers are the
 /// 45-degree views between two faces, the corner triangles the isometric ones.
-const CHAMFER: f32 = 0.25;
+const CHAMFER: f32 = 0.2;
 
 /// One clickable facet of the chamfered cube: the direction the camera goes to, its outline
 /// in cube coordinates (-1..1), and for the six main faces a label with the face's right and up
@@ -833,104 +826,259 @@ fn cube_facets() -> Vec<Facet> {
     out
 }
 
+/// The view cube's square in `view`: at the top-right corner, with room on its left for the
+/// home button and the axis triad.
+pub fn cube_rect(view: Rect) -> Rect {
+    Rect::from_min_size(pos2(view.right() - CUBE_SIZE - 8.0, view.top() + 8.0), Vec2::splat(CUBE_SIZE))
+}
+
+const CUBE_SIZE: f32 = 118.0;
+/// The column left of the cube that holds the home button above the axis triad.
+const CUBE_SIDE: f32 = 30.0;
+
+fn home_rect(cube: Rect) -> Rect {
+    Rect::from_center_size(pos2(cube.left() - CUBE_SIDE * 0.5, cube.top() + 14.0), Vec2::splat(24.0))
+}
+
+/// The cube drawn in its square: an orthographic view along the camera's.
+struct CubeView {
+    center: Pos2,
+    /// Points per cube unit (the cube spans -1..1).
+    scale: f32,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+}
+
+impl CubeView {
+    fn new(rect: Rect, cam: &Camera) -> Self {
+        let forward = cam.forward();
+        let right = forward.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let up = right.cross(forward);
+        // The farthest corner of the chamfered cube is sqrt(1 + 2 (1 - CHAMFER)^2) from the
+        // centre; leave a few points around it for the outline and the hover ring.
+        let reach = (1.0 + 2.0 * (1.0 - CHAMFER) * (1.0 - CHAMFER)).sqrt();
+        CubeView { center: rect.center(), scale: (rect.width() * 0.5 - 4.0) / reach, forward, right, up }
+    }
+
+    fn project(&self, p: Vec3) -> Pos2 {
+        pos2(self.center.x + p.dot(self.right) * self.scale, self.center.y - p.dot(self.up) * self.scale)
+    }
+
+    /// How squarely a facet turned towards `dir` faces the eye: 1 straight on, 0 or less edge-on
+    /// or turned away.
+    fn facing(&self, dir: Vec3) -> f32 {
+        -dir.normalize().dot(self.forward)
+    }
+
+    /// The facet under `pos`, as the direction a click there turns the camera to. Facets seen
+    /// almost edge-on are slivers too thin to aim at, so they are left out.
+    fn hit(&self, facets: &[Facet], pos: Pos2) -> Option<Vec3> {
+        facets
+            .iter()
+            .filter(|f| self.facing(f.dir) > 0.06)
+            .find(|f| inside_convex(pos, &f.outline.iter().map(|&p| self.project(p)).collect::<Vec<_>>()))
+            .map(|f| f.dir)
+    }
+}
+
 /// The view cube in the top-right corner of `view`: shows the orientation; a click on a face,
-/// an edge chamfer or a corner turns the camera there; a drag orbits.
+/// an edge chamfer or a corner turns the camera there; a drag orbits. The house left of it goes
+/// back to the home view.
 pub fn view_cube(ui: &mut egui::Ui, view: Rect, cam: &mut Camera) -> CubeAction {
-    let size = 110.0;
-    let rect = Rect::from_min_size(pos2(view.right() - size - 10.0, view.top() + 10.0), Vec2::splat(size));
+    let rect = cube_rect(view);
     let resp = ui.interact(rect, ui.scope_id().with("view-cube"), Sense::click_and_drag());
-    let home = Rect::from_min_size(rect.left_top() + vec2(-4.0, -2.0), Vec2::splat(20.0));
-    let home_resp = ui.interact(home, ui.scope_id().with("view-cube-home"), Sense::click());
+    let home_resp = ui.interact(home_rect(rect), ui.scope_id().with("view-cube-home"), Sense::click()).on_hover_text("Home view");
+    let facets = cube_facets();
+    // While orbiting, the facet under the pointer changes with every frame; no highlight then.
+    let hover = resp.hover_pos().filter(|_| !resp.dragged());
+    let hit = hover.and_then(|h| CubeView::new(rect, cam).hit(&facets, h));
+    paint_view_cube(ui.painter(), ui.visuals(), view, cam, hover, home_resp.hovered());
 
-    let f = cam.forward();
-    let right = f.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-    let up = right.cross(f);
-    let center = rect.center();
-    let scale = size * 0.27;
-    let project = |p: Vec3| pos2(center.x + p.dot(right) * scale, center.y - p.dot(up) * scale);
+    if home_resp.clicked() {
+        CubeAction::Home
+    } else if resp.dragged() {
+        let d = resp.drag_delta();
+        cam.orbit(glam::Vec2::new(d.x, d.y));
+        CubeAction::Moved
+    } else if resp.clicked()
+        && let Some(dir) = hit
+    {
+        look_from(cam, dir);
+        CubeAction::Moved
+    } else {
+        CubeAction::None
+    }
+}
 
-    let painter = ui.painter_at(rect.expand(4.0));
-    let v = ui.visuals();
+/// The view cube, the home button and the axis triad for the camera `cam`, as `view_cube` lays
+/// them out in `view`; the facet under `hover` and the home button when `home_hot` lit.
+pub fn paint_view_cube(painter: &egui::Painter, v: &egui::Visuals, view: Rect, cam: &Camera, hover: Option<Pos2>, home_hot: bool) {
+    let rect = cube_rect(view);
+    let painter = painter.with_clip_rect(rect.expand2(vec2(CUBE_SIDE + 4.0, 4.0)).intersect(view));
+    let cv = CubeView::new(rect, cam);
+    let facets = cube_facets();
+    let hot_dir = hover.and_then(|h| cv.hit(&facets, h));
     let dark = v.dark_mode;
-    let base = if dark { Color32::from_rgb(70, 74, 82) } else { Color32::from_rgb(236, 238, 242) };
-    let bevel = if dark { Color32::from_rgb(58, 62, 70) } else { Color32::from_rgb(214, 218, 226) };
-    let hot = Color32::from_rgb(90, 160, 230);
-    let line = if dark { Color32::from_gray(150) } else { Color32::from_gray(120) };
-    let hover = resp.hover_pos();
+    // A soft light from above, a little left of and in front of the eye: the top reads lightest,
+    // the right side darkest, and every chamfer between the faces it joins.
+    let light = (cv.up * 0.62 - cv.right * 0.3 - cv.forward * 0.72).normalize();
+    let (lit, shade) = if dark {
+        (Color32::from_rgb(118, 124, 136), Color32::from_rgb(56, 60, 69))
+    } else {
+        (Color32::from_rgb(253, 253, 254), Color32::from_rgb(190, 196, 206))
+    };
+    let rim = if dark { Color32::from_rgb(150, 157, 170) } else { Color32::from_rgb(128, 135, 148) };
+    let crease = if dark { Color32::from_rgb(40, 43, 50) } else { Color32::from_rgb(168, 175, 187) };
+    let ink = if dark { Color32::from_rgb(226, 230, 237) } else { Color32::from_rgb(58, 64, 76) };
+    let hot = Color32::from_rgb(64, 148, 232);
 
-    let mut action = CubeAction::None;
-    let mut hit_dir: Option<Vec3> = None;
-    // The cube is convex: the facets turned to the eye never overlap, so no depth sorting.
-    let mut outline_segments: Vec<[Pos2; 2]> = Vec::new();
-    for facet in cube_facets() {
-        let facing = -facet.dir.normalize().dot(f);
-        // Facets seen almost edge-on are slivers; they add nothing and are hard to hit.
-        if facing <= 0.06 {
-            continue;
-        }
-        let outline: Vec<Pos2> = facet.outline.iter().map(|&p| project(p)).collect();
-        let mut fill = if facet.label.is_some() { base } else { bevel };
-        if hover.is_some_and(|h| inside_convex(h, &outline)) {
-            hit_dir = Some(facet.dir);
-            fill = fill.lerp_to_gamma(hot, 0.5);
-        }
-        // Fill, then the outline as separate segments: a polygon stroke joins its corners with
-        // mitres, which on a thin sliver shoot out far past the cube; the segments give the
-        // soft edge the plain fill does not have.
-        for (i, a) in outline.iter().enumerate() {
-            outline_segments.push([*a, outline[(i + 1) % outline.len()]]);
+    // Every facet turned towards the eye, as seen on screen with its shade. The cube is convex:
+    // these never overlap, so they need no depth order.
+    let seen: Vec<(&Facet, Vec<Pos2>, f32)> =
+        facets.iter().filter(|f| cv.facing(f.dir) > 0.0).map(|f| (f, f.outline.iter().map(|&p| cv.project(p)).collect(), cv.facing(f.dir))).collect();
+
+    // The outline round the whole cube, filled first: its anti-aliased rim smooths the edge
+    // that the facets' plain fills leave stepped.
+    let hull = convex_hull(seen.iter().flat_map(|(_, o, _)| o.iter().copied()).collect());
+    painter.add(egui::Shape::convex_polygon(hull.clone(), shade, Stroke::NONE));
+    for (facet, outline, _) in &seen {
+        let t = ((facet.dir.normalize().dot(light) - 0.05) / 0.9).clamp(0.0, 1.0);
+        let mut fill = shade.lerp_to_gamma(lit, t);
+        if hot_dir == Some(facet.dir) {
+            fill = fill.lerp_to_gamma(hot, if dark { 0.55 } else { 0.38 });
         }
         // A plain triangle fan: egui's anti-aliased polygon pushes its corners out along the
         // bisector, which at the sharp tips of the corner triangles leaves visible spikes.
         let mut mesh = egui::epaint::Mesh::default();
-        for p in &outline {
+        for p in outline {
             mesh.colored_vertex(*p, fill);
         }
         for i in 1..outline.len() as u32 - 1 {
             mesh.add_triangle(0, i, i + 1);
         }
         painter.add(egui::Shape::mesh(mesh));
-        if let Some((label, u, w)) = facet.label
-            && facing > 0.12
-        {
-            let color = v.text_color().gamma_multiply(facing.clamp(0.25, 1.0));
-            paint_on_face(&painter, label, facet.dir, u, w, 1.0 - CHAMFER, &project, color);
+    }
+
+    // The creases between two facets that can both be seen, once each, fading out as one of them
+    // turns edge-on so that a sliver does not show as a doubled line.
+    let mut creases: Vec<([Vec3; 2], f32)> = Vec::new();
+    for facet in &facets {
+        let facing = cv.facing(facet.dir);
+        for (i, a) in facet.outline.iter().enumerate() {
+            let b = facet.outline[(i + 1) % facet.outline.len()];
+            let same = |e: &[Vec3; 2]| ((e[0] - b).length() < 1e-4 && (e[1] - *a).length() < 1e-4) || ((e[0] - *a).length() < 1e-4 && (e[1] - b).length() < 1e-4);
+            match creases.iter_mut().find(|(e, _)| same(e)) {
+                Some(e) => e.1 = e.1.min(facing),
+                None => creases.push(([*a, b], facing)),
+            }
         }
     }
-    for seg in outline_segments {
-        painter.line_segment(seg, Stroke::new(1.0, line));
+    for (e, facing) in creases {
+        let alpha = smoothstep(0.0, 0.3, facing);
+        if alpha > 0.0 {
+            painter.line_segment([cv.project(e[0]), cv.project(e[1])], Stroke::new(1.0, crease.gamma_multiply(alpha)));
+        }
     }
-    // axis triad at the cube's lower left
-    let o = pos2(rect.left() + 8.0, rect.bottom() - 8.0);
-    for (axis, color, name) in [(Vec3::X, Color32::from_rgb(220, 70, 60), "X"), (Vec3::Y, Color32::from_rgb(70, 180, 80), "Y"), (Vec3::Z, Color32::from_rgb(70, 120, 230), "Z")] {
-        let tip = o + vec2(axis.dot(right), -axis.dot(up)) * 20.0;
-        painter.line_segment([o, tip], Stroke::new(2.0, color));
-        painter.text(tip, Align2::CENTER_CENTER, name, egui::FontId::proportional(9.0), color);
-    }
-    paint_home(&painter, home.shrink(3.0), if home_resp.hovered() { hot } else { line });
 
-    if home_resp.clicked() {
-        action = CubeAction::Home;
-    } else if resp.dragged() {
-        let d = resp.drag_delta();
-        cam.orbit(glam::Vec2::new(d.x, d.y));
-        action = CubeAction::Moved;
-    } else if resp.clicked()
-        && let Some(dir) = hit_dir
-    {
-        look_from(cam, dir);
-        action = CubeAction::Moved;
+    // The faces' names lie in their planes, along each face's right and up as seen from outside.
+    let font = cube_label_font(&painter, &cv);
+    for (facet, outline, facing) in &seen {
+        if let Some((label, u, w)) = facet.label {
+            let alpha = smoothstep(0.12, 0.45, *facing);
+            if alpha > 0.0 {
+                paint_text_on_plane(&painter, label, &font, facet.dir * 1.001, u, w, 1.0 / cv.scale, &|p| Some(cv.project(p)), ink.gamma_multiply(alpha));
+            }
+        }
+        if hot_dir == Some(facet.dir) {
+            for (i, a) in outline.iter().enumerate() {
+                painter.line_segment([*a, outline[(i + 1) % outline.len()]], Stroke::new(1.0, hot));
+            }
+        }
     }
-    action
+    painter.add(egui::Shape::closed_line(hull, Stroke::new(1.0, rim)));
+
+    paint_home_button(&painter, v, home_rect(rect), home_hot, hot);
+    paint_triad(&painter, &cv, pos2(rect.left() - CUBE_SIDE * 0.5, rect.bottom() - 18.0), dark);
 }
 
-/// `text` laid flat on the cube face with outward normal `n`, along its right `u` and up `w`
-/// directions, centred and as wide as fits (the face's half side is `half`).
-fn paint_on_face(painter: &egui::Painter, text: &str, n: Vec3, u: Vec3, w: Vec3, half: f32, project: &dyn Fn(Vec3) -> Pos2, color: Color32) {
-    let size = painter.layout_no_wrap(text.to_string(), LABEL_FONT, color).size();
-    // Cube units per text point: the label spans at most 85% of the face and a third of its height.
-    let k = (1.7 * half / size.x).min(0.66 * half / size.y);
-    paint_text_on_plane(painter, text, n * 1.002, u, w, k, &|p| Some(project(p)), color);
+/// 0 below `a`, 1 above `b`, smooth between.
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The convex hull of `points`, anticlockwise on screen (Andrew's monotone chain).
+fn convex_hull(mut points: Vec<Pos2>) -> Vec<Pos2> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.dedup_by(|a, b| (*a - *b).length() < 1e-3);
+    if points.len() < 3 {
+        return points;
+    }
+    let cross = |o: Pos2, a: Pos2, b: Pos2| (a - o).x * (b - o).y - (a - o).y * (b - o).x;
+    let mut hull: Vec<Pos2> = Vec::with_capacity(points.len() * 2);
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &Pos2>> = if pass == 0 { Box::new(points.iter()) } else { Box::new(points.iter().rev()) };
+        for &p in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+/// The size of the faces' names: one for all six, the largest at which the longest fits. The
+/// glyphs are laid out at the size they show at when a face is seen straight on, so they stay
+/// sharp.
+fn cube_label_font(painter: &egui::Painter, cv: &CubeView) -> egui::FontId {
+    let face = 2.0 * (1.0 - CHAMFER) * cv.scale;
+    let probe = egui::FontId::proportional(20.0);
+    let widest = FACES.iter().map(|f| painter.layout_no_wrap(f.3.to_string(), probe.clone(), Color32::WHITE).size().x).fold(0.0, f32::max);
+    egui::FontId::proportional((20.0 * 0.76 * face / widest).min(face * 0.3).round())
+}
+
+/// A house: back to the home view. A soft square behind it while the pointer is on it.
+fn paint_home_button(painter: &egui::Painter, v: &egui::Visuals, r: Rect, hot: bool, accent: Color32) {
+    if hot {
+        painter.rect_filled(r, 5.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let c = if hot { accent } else { v.widgets.inactive.fg_stroke.color };
+    let icon = Rect::from_center_size(r.center(), Vec2::splat(15.0));
+    let at = |x: f32, y: f32| pos2(icon.left() + x * icon.width(), icon.top() + y * icon.height());
+    let s = Stroke::new(1.4, c);
+    // The roof overhangs the walls; the door stands on the floor line.
+    painter.add(egui::Shape::line(vec![at(0.02, 0.52), at(0.5, 0.08), at(0.98, 0.52)], s));
+    painter.add(egui::Shape::line(vec![at(0.18, 0.4), at(0.18, 0.94), at(0.82, 0.94), at(0.82, 0.4)], s));
+    painter.add(egui::Shape::line(vec![at(0.4, 0.94), at(0.4, 0.66), at(0.6, 0.66), at(0.6, 0.94)], s));
+}
+
+/// The X, Y and Z axes as the cube is turned, from `origin`: the ones pointing away drawn
+/// first, and a letter past each tip that fades as its axis turns towards the eye.
+fn paint_triad(painter: &egui::Painter, cv: &CubeView, origin: Pos2, dark: bool) {
+    let len = 12.0;
+    let mut axes = [
+        (Vec3::X, "X", if dark { Color32::from_rgb(240, 96, 88) } else { Color32::from_rgb(214, 60, 52) }),
+        (Vec3::Y, "Y", if dark { Color32::from_rgb(110, 200, 110) } else { Color32::from_rgb(52, 152, 64) }),
+        (Vec3::Z, "Z", if dark { Color32::from_rgb(100, 150, 245) } else { Color32::from_rgb(48, 104, 216) }),
+    ];
+    axes.sort_by(|a, b| b.0.dot(cv.forward).total_cmp(&a.0.dot(cv.forward)));
+    let font = egui::FontId::proportional(10.0);
+    for (axis, name, color) in axes {
+        let d = vec2(axis.dot(cv.right), -axis.dot(cv.up));
+        let tip = origin + d * len;
+        painter.line_segment([origin, tip], Stroke::new(1.6, color));
+        painter.circle_filled(tip, 1.3, color);
+        let alpha = smoothstep(0.2, 0.55, d.length());
+        let dir = d.normalized();
+        if alpha > 0.0 && dir.is_finite() {
+            painter.text(tip + dir * 6.5, Align2::CENTER_CENTER, name, font.clone(), color.gamma_multiply(alpha));
+        }
+    }
+    painter.circle_filled(origin, 1.8, if dark { Color32::from_gray(200) } else { Color32::from_gray(90) });
 }
 
 const LABEL_FONT: egui::FontId = egui::FontId::proportional(14.0);
@@ -940,8 +1088,8 @@ const LABEL_FONT: egui::FontId = egui::FontId::proportional(14.0);
 /// so the text follows the plane in any projection. Drawn twice, half a point apart, for a
 /// bolder weight than the default font has. Nothing is drawn if a point does not project.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_text_on_plane(painter: &egui::Painter, text: &str, center: Vec3, u: Vec3, w: Vec3, k: f32, project: &dyn Fn(Vec3) -> Option<Pos2>, color: Color32) {
-    let galley = painter.layout_no_wrap(text.to_string(), LABEL_FONT, color);
+pub fn paint_text_on_plane(painter: &egui::Painter, text: &str, font: &egui::FontId, center: Vec3, u: Vec3, w: Vec3, k: f32, project: &dyn Fn(Vec3) -> Option<Pos2>, color: Color32) {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
     let [aw, ah] = painter.fonts(|f| f.font_image_size());
     let size = galley.size();
     let mut mesh = egui::epaint::Mesh::default();
@@ -1017,7 +1165,7 @@ pub fn ground_labels(painter: &egui::Painter, grid: crate::render::GroundGrid, v
             if !project(at).is_some_and(|p| view.expand(60.0).contains(p)) {
                 continue;
             }
-            paint_text_on_plane(painter, &text, at, u, w, k, &project, color);
+            paint_text_on_plane(painter, &text, &LABEL_FONT, at, u, w, k, &project, color);
         }
     }
 }
@@ -1264,6 +1412,26 @@ mod tests {
         dirs.sort();
         dirs.dedup();
         assert_eq!(dirs.len(), 26, "every direction once");
+    }
+
+    #[test]
+    fn every_cube_edge_joins_two_facets() {
+        // The creases are drawn once per edge with the lesser facing of its two facets.
+        let facets = cube_facets();
+        let edges: Vec<[Vec3; 2]> = facets.iter().flat_map(|f| (0..f.outline.len()).map(|i| [f.outline[i], f.outline[(i + 1) % f.outline.len()]])).collect();
+        for e in &edges {
+            let n = edges.iter().filter(|o| ((o[0] - e[0]).length() < 1e-4 && (o[1] - e[1]).length() < 1e-4) || ((o[0] - e[1]).length() < 1e-4 && (o[1] - e[0]).length() < 1e-4)).count();
+            assert_eq!(n, 2, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn convex_hull_keeps_the_outer_points() {
+        let pts = vec![pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(5.0, 5.0), pos2(10.0, 10.0), pos2(0.0, 10.0), pos2(10.0, 0.0)];
+        let hull = convex_hull(pts);
+        assert_eq!(hull.len(), 4);
+        assert!(!hull.contains(&pos2(5.0, 5.0)));
+        assert!(inside_convex(pos2(5.0, 5.0), &hull));
     }
 
     #[test]
