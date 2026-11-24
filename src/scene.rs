@@ -17,11 +17,13 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use serde_json::Value;
 
-/// Where two flat faces meet, an edge is drawn if they fold by more than `STRONG_EDGE_DEG`, or by
-/// more than `WEAK_EDGE_DEG` when it carries on in a straight line from an edge that is drawn
-/// (edge detection with hysteresis). A coarse mesh of a round part (a cable) folds by 20-35
-/// degrees all over: its seams stay hidden instead of showing as scattered dashes, while a crease
-/// that softens along its length stays one line.
+/// Where two flat faces meet, the edge between them is drawn, however little they fold, unless
+/// both are single triangles: the facets of a solid sewn from a mesh. Between those an edge is
+/// drawn if they fold by more than `STRONG_EDGE_DEG`, or by more than `WEAK_EDGE_DEG` when it
+/// carries on in a straight line from an edge that is drawn (edge detection with hysteresis). A
+/// coarse mesh of a round part (a cable) folds by 20-35 degrees all over: its seams stay hidden
+/// instead of showing as scattered dashes, while a crease that softens along its length stays
+/// one line. A chamfer on a chamfer folds by 22.5 degrees and keeps its edges.
 const WEAK_EDGE_DEG: f32 = 25.0;
 const STRONG_EDGE_DEG: f32 = 40.0;
 /// How far a weak edge may turn from the line it continues.
@@ -352,12 +354,18 @@ enum Strength {
 }
 
 /// The edges to draw, as a line list of mesh points (see `WEAK_EDGE_DEG`): the outline of open
-/// shells, borders where a curved face meets another, sharp folds between flat faces, and gentler
-/// folds that continue a drawn line. Never lines inside one face, so a cylinder shows its rims
-/// and not its facets.
+/// shells, borders where a curved face meets another, the borders of flat faces that are more
+/// than one triangle, and between single triangles sharp folds and gentler ones that continue a
+/// drawn line. Never lines inside one face, so a cylinder shows its rims and not its facets.
 fn mesh_edges(pts: &[Vec3], canon: &[u32], corners: &[u32], tri_face: &[u32], unit: &[Vec3], curved: &[bool]) -> Vec<Vec3> {
     let (cos_weak, cos_strong) = (WEAK_EDGE_DEG.to_radians().cos(), STRONG_EDGE_DEG.to_radians().cos());
     let is_curved = |f: u32| curved.get(f as usize).copied().unwrap_or(false);
+    // A face of one triangle may be a facet of a sewn mesh; one of more is a face of the model.
+    let mut triangles_of = vec![0u32; tri_face.iter().map(|&f| f as usize + 1).max().unwrap_or(0)];
+    for &f in tri_face {
+        triangles_of[f as usize] += 1;
+    }
+    let facet = |f: u32| triangles_of.get(f as usize).is_some_and(|&n| n <= 1);
     // edge (by welded points) -> (first triangle, second triangle, how many triangles share it)
     let mut shared: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::with_capacity(corners.len());
     for (t, tri) in corners.chunks_exact(3).enumerate() {
@@ -382,7 +390,7 @@ fn mesh_edges(pts: &[Vec3], canon: &[u32], corners: &[u32], tri_face: &[u32], un
             let fold = unit[t1 as usize].dot(unit[t2 as usize]);
             if fa == fb {
                 None
-            } else if is_curved(fa) || is_curved(fb) || fold < cos_strong {
+            } else if is_curved(fa) || is_curved(fb) || !(facet(fa) && facet(fb)) || fold < cos_strong {
                 Some(Strength::Strong)
             } else if fold < cos_weak {
                 Some(Strength::Weak)
@@ -582,6 +590,21 @@ mod tests {
     fn a_shallow_seam_between_flat_faces_is_not_drawn() {
         // only the 4 outline edges: the facets of a sewn mesh read as one surface
         assert_eq!(shallow(true, &[]).edges.len(), 4 * 2);
+    }
+
+    #[test]
+    fn a_shallow_fold_between_faces_of_the_model_is_drawn() {
+        // two squares, two triangles each, folded 10 degrees along x = 1: a chamfer on a chamfer
+        let z = 10f32.to_radians().tan();
+        let pts = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, z, 2.0, 1.0, z];
+        let tris = [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2];
+        let p = payload(&pts, &tris, &[0, 0, 1, 1]);
+        let h = json!({"meshes": [{"index": 0, "points": 6, "triangles": 4, "faces": 2, "brep_edges": false,
+                                   "curved_faces": [], "closed": false, "edge_points": 0, "edge_segments": 0,
+                                   "offset": 0, "size": p.len()}]});
+        let m = parse_meshes(&h, &p).unwrap().meshes.remove(0).1;
+        // the fold and the 6 outline edges; not the diagonals inside the squares
+        assert_eq!(m.edges.len(), 7 * 2);
     }
 
     #[test]
