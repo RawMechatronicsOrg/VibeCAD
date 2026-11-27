@@ -32,10 +32,15 @@ impl KdTree {
         if k == 0 {
             return;
         }
-        self.search(0, self.entries.len(), q, k, out);
+        self.search(0, self.entries.len(), q, k, out, 0.0, &mut [0.0; 3]);
     }
 
-    fn search(&self, lo: usize, hi: usize, q: [f32; 3], k: usize, out: &mut Vec<(f32, u32)>) {
+    /// `rd` is the squared distance from `q` to the cell of this subtree, `off` how far `q` lies
+    /// outside it along each axis (0 inside): stepping into the far side of a split changes one of
+    /// them, so the distance to that side's cell is known at once (Arya and Mount's incremental
+    /// distance), and a cell farther than the k-th nearest so far is never entered.
+    #[allow(clippy::too_many_arguments)]
+    fn search(&self, lo: usize, hi: usize, q: [f32; 3], k: usize, out: &mut Vec<(f32, u32)>, rd: f32, off: &mut [f32; 3]) {
         if hi - lo <= LEAF {
             for e in &self.entries[lo..hi] {
                 offer(out, k, d2(e.p, q), e.id);
@@ -48,9 +53,13 @@ impl KdTree {
         offer(out, k, d2(e.p, q), e.id);
         let delta = q[axis] - e.p[axis];
         let (near, far) = if delta < 0.0 { ((lo, mid), (mid + 1, hi)) } else { ((mid + 1, hi), (lo, mid)) };
-        self.search(near.0, near.1, q, k, out);
-        if out.len() < k || delta * delta < out[out.len() - 1].0 {
-            self.search(far.0, far.1, q, k, out);
+        self.search(near.0, near.1, q, k, out, rd, off);
+        let old = off[axis];
+        let far_rd = rd - old * old + delta * delta;
+        if out.len() < k || far_rd < out[out.len() - 1].0 {
+            off[axis] = delta;
+            self.search(far.0, far.1, q, k, out, far_rd, off);
+            off[axis] = old;
         }
     }
 }

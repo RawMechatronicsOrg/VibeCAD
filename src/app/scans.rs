@@ -207,18 +207,25 @@ impl App {
             match rx.try_recv() {
                 Ok(Ok(c)) => {
                     let c = Arc::new(c);
-                    if let Err(e) = self.renderer.add_cloud(s.key, c.clone()) {
-                        self.error = Some(format!("{name}: {e}"));
-                        s.state = State::Failed(e);
-                        continue;
-                    }
+                    let note = match self.renderer.add_cloud(s.key, c.clone()) {
+                        Err(e) => {
+                            self.error = Some(format!("{name}: {e}"));
+                            s.state = State::Failed(e);
+                            continue;
+                        }
+                        Ok(note) => note,
+                    };
+                    // Where the time went, for a file read (not from the cache).
+                    let stages: Vec<String> = c.timings.iter().map(|(what, ms)| format!("{what} {:.1}", ms / 1e3)).collect();
                     self.info = Some(format!(
-                        "{}: {} points{} in {:.1} s",
+                        "{}: {} points{}{} in {:.1} s{}",
                         s.file.file_name().map_or_else(|| name.clone(), |f| f.to_string_lossy().into_owned()),
                         c.points.len(),
+                        if c.triangles.is_empty() { String::new() } else { format!(", {} triangles", c.triangles.len()) },
                         if c.from_cache { " from the cache" } else { "" },
-                        c.load_ms / 1e3
-                    ));
+                        c.load_ms / 1e3,
+                        if stages.is_empty() { String::new() } else { format!(" ({})", stages.join(", ")) },
+                    ) + &note.map_or_else(String::new, |n| format!(" · {n}")));
                     s.marks = Marks::new(c.points.len());
                     s.state = State::Ready(c);
                     arrived.push(name.clone());
@@ -320,15 +327,22 @@ impl App {
                 let size = Vec3::from(h.hi) - Vec3::from(h.lo);
                 let deleted = s.marks.deleted();
                 format!(
-                    "{} points{} · {} · {:.1} × {:.1} × {:.1} mm{}{}",
+                    "{} points{}{} · {} · {:.1} × {:.1} × {:.1} mm{}{}",
                     c.points.len(),
                     if deleted > 0 { format!(" ({deleted} deleted)") } else { String::new() },
+                    if c.triangles.is_empty() { String::new() } else { format!(", {} triangles", c.triangles.len()) },
                     h.format,
                     size.x,
                     size.y,
                     size.z,
                     if h.has_color { " · colours" } else { "" },
-                    if h.normals_estimated { " · normals fitted" } else { " · normals from the file" },
+                    if !h.normals_estimated {
+                        " · normals from the file"
+                    } else if c.triangles.is_empty() {
+                        " · normals fitted"
+                    } else {
+                        " · normals from the faces"
+                    },
                 )
             }
         })

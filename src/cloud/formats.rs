@@ -1,7 +1,7 @@
-//! Reading scans: PLY (text and binary), STL (text and binary), OBJ vertices, text point lists
-//! (XYZ, ASC, PTS, TXT, CSV) and E57. Every reader streams its file and hands each point to a
-//! `Sink`; none holds the file in memory. Lengths are taken as millimetres, except E57, which
-//! is in metres by its standard.
+//! Reading scans: PLY (text and binary), STL (text and binary), OBJ, text point lists (XYZ, ASC,
+//! PTS, TXT, CSV) and E57. Every reader streams its file and hands each point, and each face of
+//! a mesh, to a `Sink`; none holds the file in memory. Lengths are taken as millimetres, except
+//! E57, which is in metres by its standard.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -16,10 +16,12 @@ use super::{Point, oct_encode, rgba};
 /// What the window can read, for the file dialog.
 pub const EXTENSIONS: &[&str] = &["ply", "stl", "obj", "xyz", "asc", "pts", "txt", "csv", "e57"];
 
-/// The points of a file, relative to its first point.
+/// The points of a file, relative to its first point, and the triangles of a mesh between them.
 pub struct Imported {
     pub base: [f64; 3],
     pub points: Vec<Point>,
+    /// Corners as indices into `points`; empty for a point cloud.
+    pub triangles: Vec<[u32; 3]>,
     pub has_color: bool,
     pub has_normals: bool,
     pub format: &'static str,
@@ -29,13 +31,15 @@ pub struct Imported {
 pub struct Sink<'a> {
     base: Option<[f64; 3]>,
     points: Vec<Point>,
+    triangles: Vec<[u32; 3]>,
     cancel: &'a AtomicBool,
 }
 
 impl Sink<'_> {
-    fn push(&mut self, p: [f64; 3], color: [u8; 3], normal: [f32; 3]) -> Result<()> {
+    /// A point; its index, or None when it is not a point (not finite) and was left out.
+    fn push(&mut self, p: [f64; 3], color: [u8; 3], normal: [f32; 3]) -> Result<Option<u32>> {
         if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
-            return Ok(());
+            return Ok(None);
         }
         let base = *self.base.get_or_insert(p);
         if self.points.len() & 0xF_FFFF == 0 && self.cancel.load(Ordering::Relaxed) {
@@ -49,6 +53,25 @@ impl Sink<'_> {
             color: rgba(color),
             normal: oct_encode(normal),
         });
+        Ok(Some(self.points.len() as u32 - 1))
+    }
+
+    /// A face of a mesh by its corners (indices given by `push`), as a fan of triangles. A face
+    /// with a corner left out, or fewer than three, is left out too.
+    fn face(&mut self, corners: &[Option<u32>]) -> Result<()> {
+        if corners.len() < 3 || corners.iter().any(Option::is_none) {
+            return Ok(());
+        }
+        if self.triangles.len() & 0xF_FFFF == 0 && self.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let c = |k: usize| corners[k].unwrap_or(0);
+        for k in 1..corners.len() - 1 {
+            let t = [c(0), c(k), c(k + 1)];
+            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                self.triangles.push(t);
+            }
+        }
         Ok(())
     }
 }
@@ -85,7 +108,7 @@ const NO_NORMAL: [f32; 3] = [0.0, 0.0, 1.0];
 
 pub fn read(path: &Path, read: &AtomicU64, cancel: &AtomicBool) -> Result<Imported> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let mut sink = Sink { base: None, points: Vec::new(), cancel };
+    let mut sink = Sink { base: None, points: Vec::new(), triangles: Vec::new(), cancel };
     if ext == "e57" {
         let (has_color, _) = e57(path, &mut sink, read)?;
         return finish(sink, has_color, false, "E57");
@@ -100,11 +123,12 @@ pub fn read(path: &Path, read: &AtomicU64, cancel: &AtomicBool) -> Result<Import
         }
         "stl" => {
             stl(&mut r, len, &mut sink)?;
-            (false, true, "STL")
+            // Its normals come from its faces, as any mesh's without its own.
+            (false, false, "STL")
         }
         "obj" => {
-            let c = obj(&mut r, &mut sink)?;
-            (c, false, "OBJ")
+            let (c, n) = obj(&mut r, &mut sink)?;
+            (c, n, "OBJ")
         }
         "xyz" | "asc" | "pts" | "txt" | "csv" => {
             let (c, n) = text(&mut r, &mut sink)?;
@@ -117,7 +141,7 @@ pub fn read(path: &Path, read: &AtomicU64, cancel: &AtomicBool) -> Result<Import
 
 fn finish(sink: Sink, has_color: bool, has_normals: bool, format: &'static str) -> Result<Imported> {
     let Some(base) = sink.base else { bail!("the file has no points") };
-    Ok(Imported { base, points: sink.points, has_color, has_normals, format })
+    Ok(Imported { base, points: sink.points, triangles: sink.triangles, has_color, has_normals, format })
 }
 
 // ---- PLY -------------------------------------------------------------------------------
@@ -260,6 +284,10 @@ fn ply(r: &mut impl BufRead, sink: &mut Sink) -> Result<(bool, bool)> {
         (Some(a), Some(b), Some(c)) => Some([a, b, c]),
         _ => None,
     };
+    // The faces come after the vertices; the elements between them are read past.
+    let faces = elements[vi + 1..].iter().position(|e| e.name == "face").map(|k| vi + 1 + k);
+    // Where each vertex of the file went (u32::MAX: left out), for the faces.
+    let mut map: Vec<u32> = Vec::new();
     let mut vals = vec![0.0f64; v.props.len()];
     // Some exporters write normals of zero: a file of those has none.
     let zero_normals = std::cell::Cell::new(0u64);
@@ -284,7 +312,10 @@ fn ply(r: &mut impl BufRead, sink: &mut Sink) -> Result<(bool, bool)> {
                 }
                 vals[k] = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("PLY: a vertex line has too few numbers"))?;
             }
-            emit(&vals, sink)?;
+            let kept = emit(&vals, sink)?;
+            if faces.is_some() {
+                map.push(kept.unwrap_or(u32::MAX));
+            }
         }
     } else {
         if v.props.iter().any(|p| p.list.is_some()) {
@@ -307,12 +338,87 @@ fn ply(r: &mut impl BufRead, sink: &mut Sink) -> Result<(bool, bool)> {
                 for (k, p) in v.props.iter().enumerate() {
                     vals[k] = p.ty.decode(&rec[offsets[k]..], big);
                 }
-                emit(&vals, sink)?;
+                let kept = emit(&vals, sink)?;
+                if faces.is_some() {
+                    map.push(kept.unwrap_or(u32::MAX));
+                }
             }
             left -= n as u64;
         }
     }
+    if let Some(fi) = faces {
+        for e in &elements[vi + 1..fi] {
+            skip_element(r, e, &format)?;
+        }
+        ply_faces(r, &elements[fi], &format, &map, sink)?;
+    }
     Ok((color.is_some(), normal.is_some() && zero_normals.get() * 2 < v.count))
+}
+
+/// The longest list a PLY face may have: past it the file is taken as broken (a count read
+/// from garbage would hang the reader or ask for gigabytes).
+const MAX_LIST: usize = 1 << 16;
+
+/// The faces of a PLY: its list of vertex indices, through `map` to the points kept. Faces
+/// written before the vertices are not read.
+fn ply_faces(r: &mut impl BufRead, e: &Element, format: &PlyFormat, map: &[u32], sink: &mut Sink) -> Result<()> {
+    let Some(li) = e.props.iter().position(|p| p.list.is_some() && (p.name == "vertex_indices" || p.name == "vertex_index")) else {
+        return Ok(());
+    };
+    let corner = |v: f64| map.get(v as usize).copied().filter(|&m| m != u32::MAX && v >= 0.0);
+    let mut corners: Vec<Option<u32>> = Vec::with_capacity(8);
+    if *format == PlyFormat::Ascii {
+        let mut line = String::new();
+        for _ in 0..e.count {
+            line.clear();
+            if read_line(r, &mut line)? == 0 {
+                bail!("PLY: the file ends before its {} faces", e.count);
+            }
+            let mut it = line.split_ascii_whitespace().map(|w| w.parse::<f64>().unwrap_or(f64::NAN));
+            corners.clear();
+            for (k, p) in e.props.iter().enumerate() {
+                let n = if p.list.is_some() { it.next().unwrap_or(0.0) } else { 1.0 };
+                if !(0.0..=MAX_LIST as f64).contains(&n) {
+                    bail!("PLY: a face with {n} corners");
+                }
+                for v in it.by_ref().take(n as usize) {
+                    if k == li {
+                        corners.push(corner(v));
+                    }
+                }
+            }
+            sink.face(&corners)?;
+        }
+        return Ok(());
+    }
+    let big = *format == PlyFormat::Big;
+    let mut buf = vec![0u8; 64];
+    for _ in 0..e.count {
+        corners.clear();
+        for (k, p) in e.props.iter().enumerate() {
+            let n = match p.list {
+                Some(c) => {
+                    r.read_exact(&mut buf[..c.size()]).context("PLY: the file ends before its faces")?;
+                    let n = c.decode(&buf, big);
+                    if !(0.0..=MAX_LIST as f64).contains(&n) {
+                        bail!("PLY: a face with {n} corners");
+                    }
+                    n as usize
+                }
+                None => 1,
+            };
+            let bytes = n * p.ty.size();
+            if buf.len() < bytes {
+                buf.resize(bytes, 0);
+            }
+            r.read_exact(&mut buf[..bytes]).context("PLY: the file ends before its faces")?;
+            if k == li {
+                corners.extend(buf[..bytes].chunks_exact(p.ty.size()).map(|b| corner(p.ty.decode(b, big))));
+            }
+        }
+        sink.face(&corners)?;
+    }
+    Ok(())
 }
 
 fn skip_element(r: &mut impl BufRead, e: &Element, format: &PlyFormat) -> Result<()> {
@@ -363,20 +469,24 @@ fn stl(r: &mut impl BufRead, len: u64, sink: &mut Sink) -> Result<()> {
     let mut corners: HashMap<[u32; 3], u32> = HashMap::new();
     let mut pos: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
     let mut add = |tri: [[f32; 3]; 3]| {
         let [a, b, c] = tri.map(glam::Vec3::from);
         let n = (b - a).cross(c - a); // twice the area, along the normal
-        for p in tri {
+        let mut t = [0u32; 3];
+        for (j, p) in tri.into_iter().enumerate() {
             let k = corners.entry(p.map(f32::to_bits)).or_insert_with(|| {
                 pos.push(p);
                 normals.push([0.0; 3]);
                 pos.len() as u32 - 1
             });
+            t[j] = *k;
             let acc = &mut normals[*k as usize];
             acc[0] += n.x;
             acc[1] += n.y;
             acc[2] += n.z;
         }
+        tris.push(t);
     };
     if binary {
         r.read_exact(&mut header)?;
@@ -412,36 +522,54 @@ fn stl(r: &mut impl BufRead, len: u64, sink: &mut Sink) -> Result<()> {
     if pos.is_empty() {
         bail!("STL: no triangles");
     }
-    for (p, n) in pos.iter().zip(&normals) {
-        sink.push(p.map(f64::from), NO_COLOR, *n)?;
+    let kept: Vec<Option<u32>> = pos.iter().zip(&normals).map(|(p, n)| sink.push(p.map(f64::from), NO_COLOR, *n)).collect::<Result<_>>()?;
+    for t in tris {
+        sink.face(&t.map(|k| kept[k as usize]))?;
     }
     Ok(())
 }
 
 // ---- OBJ and text point lists ----------------------------------------------------------
 
-/// The `v` lines of an OBJ, with the colour some scanners add after the position (0..1).
-fn obj(r: &mut impl BufRead, sink: &mut Sink) -> Result<bool> {
+/// An OBJ: its `v` lines, with the colour some scanners add after the position (0..1), and its
+/// `f` lines (`v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices counting back). Normals are
+/// fitted later, from the faces when there are any.
+fn obj(r: &mut impl BufRead, sink: &mut Sink) -> Result<(bool, bool)> {
     let mut line = String::new();
     let mut has_color = None;
+    // Where each `v` went (u32::MAX: left out).
+    let mut map: Vec<u32> = Vec::new();
+    let mut corners: Vec<Option<u32>> = Vec::with_capacity(8);
     loop {
         line.clear();
         if read_line(r, &mut line)? == 0 {
             break;
         }
         let mut words = line.split_ascii_whitespace();
-        if words.next() != Some("v") {
-            continue;
+        match words.next() {
+            Some("v") => {
+                let v: Vec<f64> = words.filter_map(|s| s.parse().ok()).collect();
+                if v.len() < 3 {
+                    map.push(u32::MAX);
+                    continue;
+                }
+                let colored = *has_color.get_or_insert(v.len() >= 6);
+                let c = if colored && v.len() >= 6 { [v[3], v[4], v[5]].map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8) } else { NO_COLOR };
+                map.push(sink.push([v[0], v[1], v[2]], c, NO_NORMAL)?.unwrap_or(u32::MAX));
+            }
+            Some("f") => {
+                corners.clear();
+                for w in words.take_while(|w| !w.starts_with('#')) {
+                    let i: i64 = w.split('/').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let at = if i > 0 { i - 1 } else { map.len() as i64 + i };
+                    corners.push(usize::try_from(at).ok().and_then(|at| map.get(at)).copied().filter(|&m| m != u32::MAX));
+                }
+                sink.face(&corners)?;
+            }
+            _ => {}
         }
-        let v: Vec<f64> = words.filter_map(|s| s.parse().ok()).collect();
-        if v.len() < 3 {
-            continue;
-        }
-        let colored = *has_color.get_or_insert(v.len() >= 6);
-        let c = if colored && v.len() >= 6 { [v[3], v[4], v[5]].map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8) } else { NO_COLOR };
-        sink.push([v[0], v[1], v[2]], c, NO_NORMAL)?;
     }
-    Ok(has_color.unwrap_or(false))
+    Ok((has_color.unwrap_or(false), false))
 }
 
 /// What the columns after x, y, z hold, guessed from the first line of numbers.
@@ -477,33 +605,107 @@ fn guess_columns(v: &[f64]) -> Columns {
 }
 
 /// One point per line, numbers apart by spaces, tabs, commas or semicolons. Lines with fewer
-/// than three numbers (a header, a count) are passed over.
+/// than three numbers (a header, a count) are passed over. The file is read in blocks of
+/// `TEXT_BLOCK`, each cut at its last line end and parsed piece by piece on every core; the
+/// points keep the file's order.
 fn text(r: &mut impl BufRead, sink: &mut Sink) -> Result<(bool, bool)> {
-    let mut line = String::new();
-    let mut cols = None;
-    let mut v: Vec<f64> = Vec::with_capacity(12);
+    use rayon::prelude::*;
+    let mut cols: Option<Columns> = None;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut first = true;
     loop {
-        line.clear();
-        if read_line(r, &mut line)? == 0 {
+        let mut block = std::mem::take(&mut carry);
+        let had = block.len();
+        block.resize(had + TEXT_BLOCK, 0);
+        let mut got = 0;
+        while had + got < block.len() {
+            let n = match r.read(&mut block[had + got..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        block.truncate(had + got);
+        let end = got == 0 || had + got < had + TEXT_BLOCK;
+        if block.is_empty() {
             break;
         }
-        v.clear();
-        for s in line.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';').filter(|s| !s.is_empty()) {
-            match s.parse::<f64>() {
-                Ok(x) => v.push(x),
-                Err(_) => break,
+        // Whole lines only; the rest waits for the next block, all of it when no line ends here.
+        let cut = if end { block.len() } else { block.iter().rposition(|&b| b == b'\n').map_or(0, |k| k + 1) };
+        carry = block[cut..].to_vec();
+        block.truncate(cut);
+        if first {
+            if block.starts_with(&[0xef, 0xbb, 0xbf]) {
+                block.drain(..3);
             }
+            first = false;
         }
-        if v.len() < 3 {
+        if cols.is_none() {
+            cols = block.split(|&b| b == b'\n').map(numbers).find(|v| v.len() >= 3).map(|v| guess_columns(&v));
+        }
+        let Some(c) = cols else {
+            if end {
+                break;
+            }
             continue;
+        };
+        let pieces = pieces_at_lines(&block, 1 << 20);
+        let parsed: Vec<Vec<TextPoint>> = pieces.par_iter().map(|piece| piece.split(|&b| b == b'\n').filter_map(|l| text_point(&numbers(l), c)).collect()).collect();
+        for (p, color, normal) in parsed.into_iter().flatten() {
+            sink.push(p, color, normal)?;
         }
-        let c: Columns = *cols.get_or_insert_with(|| guess_columns(&v));
-        let color = c.color.filter(|&at| v.len() >= at + 3).map_or(NO_COLOR, |at| [v[at], v[at + 1], v[at + 2]].map(|x| x.clamp(0.0, 255.0) as u8));
-        let normal = c.normal.filter(|&at| v.len() >= at + 3).map_or(NO_NORMAL, |at| [v[at] as f32, v[at + 1] as f32, v[at + 2] as f32]);
-        sink.push([v[0], v[1], v[2]], color, normal)?;
+        if end {
+            break;
+        }
     }
     let c = cols.unwrap_or(Columns { color: None, normal: None });
     Ok((c.color.is_some(), c.normal.is_some()))
+}
+
+/// Bytes of a text point list read and parsed at a time.
+const TEXT_BLOCK: usize = 32 << 20;
+
+/// `block` cut into pieces of about `size` bytes, each ending at a line end.
+fn pieces_at_lines(block: &[u8], size: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = block;
+    while rest.len() > size {
+        let cut = rest[size..].iter().position(|&b| b == b'\n').map_or(rest.len(), |k| size + k + 1);
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// The numbers a line starts with, up to the first word that is not one.
+fn numbers(line: &[u8]) -> Vec<f64> {
+    let mut v = Vec::with_capacity(9);
+    for w in line.split(|&b| b.is_ascii_whitespace() || b == b',' || b == b';').filter(|w| !w.is_empty()) {
+        match std::str::from_utf8(w).ok().and_then(|w| w.parse::<f64>().ok()) {
+            Some(x) => v.push(x),
+            None => break,
+        }
+    }
+    v
+}
+
+/// A point of a text list: position, colour, normal.
+type TextPoint = ([f64; 3], [u8; 3], [f32; 3]);
+
+fn text_point(v: &[f64], c: Columns) -> Option<TextPoint> {
+    if v.len() < 3 {
+        return None;
+    }
+    let color = c.color.filter(|&at| v.len() >= at + 3).map_or(NO_COLOR, |at| [v[at], v[at + 1], v[at + 2]].map(|x| x.clamp(0.0, 255.0) as u8));
+    let normal = c.normal.filter(|&at| v.len() >= at + 3).map_or(NO_NORMAL, |at| [v[at] as f32, v[at + 1] as f32, v[at + 2] as f32]);
+    Some(([v[0], v[1], v[2]], color, normal))
 }
 
 // ---- E57 -------------------------------------------------------------------------------
@@ -543,8 +745,8 @@ fn e57(path: &Path, sink: &mut Sink, read: &AtomicU64) -> Result<(bool, bool)> {
 // ---- writing ---------------------------------------------------------------------------
 
 /// Write the points of a scan not deleted as a binary PLY, in document coordinates (`model`
-/// takes scan coordinates there): x, y, z as doubles, the normals, the colours when it has them.
-/// Returns how many points were written.
+/// takes scan coordinates there): x, y, z as doubles, the normals, the colours when it has them;
+/// and a mesh's triangles whose corners are all kept. Returns how many points were written.
 pub fn write_ply(path: &Path, cloud: &super::Cloud, marks: &super::marks::Marks, model: glam::DMat4) -> Result<usize> {
     use std::io::Write as _;
     let keep = cloud.points.len().saturating_sub(marks.deleted());
@@ -555,6 +757,19 @@ pub fn write_ply(path: &Path, cloud: &super::Cloud, marks: &super::marks::Marks,
     );
     if color {
         head += "property uchar red\nproperty uchar green\nproperty uchar blue\n";
+    }
+    // Where each point kept goes in the file, for the faces.
+    let mut place = vec![u32::MAX; cloud.points.len()];
+    let mut next = 0u32;
+    for (i, at) in place.iter_mut().enumerate() {
+        if marks.get(i) & super::marks::DELETED == 0 {
+            *at = next;
+            next += 1;
+        }
+    }
+    let faces: Vec<[u32; 3]> = cloud.triangles.iter().map(|t| t.map(|v| place[v as usize])).filter(|t| !t.contains(&u32::MAX)).collect();
+    if !faces.is_empty() {
+        head += &format!("element face {}\nproperty list uchar uint vertex_indices\n", faces.len());
     }
     head += "end_header\n";
     let tmp = path.with_extension("ply.part");
@@ -580,6 +795,13 @@ pub fn write_ply(path: &Path, cloud: &super::Cloud, marks: &super::marks::Marks,
             w.write_all(&rec)?;
             written += 1;
         }
+        // A mirroring placement turns the faces inside out: wind them back.
+        let mirrored = model.determinant() < 0.0;
+        for f in &faces {
+            let f = if mirrored { [f[0], f[2], f[1]] } else { *f };
+            w.write_all(&[3])?;
+            w.write_all(bytemuck::cast_slice(&f))?;
+        }
         w.flush()?;
         Ok(())
     })();
@@ -598,9 +820,68 @@ mod tests {
 
     fn run(f: impl FnOnce(&mut Sink) -> Result<()>) -> Vec<Point> {
         let cancel = AtomicBool::new(false);
-        let mut s = Sink { base: None, points: Vec::new(), cancel: &cancel };
+        let mut s = Sink { base: None, points: Vec::new(), triangles: Vec::new(), cancel: &cancel };
         f(&mut s).unwrap();
         s.points
+    }
+
+    fn run_mesh(f: impl FnOnce(&mut Sink) -> Result<()>) -> (Vec<Point>, Vec<[u32; 3]>) {
+        let cancel = AtomicBool::new(false);
+        let mut s = Sink { base: None, points: Vec::new(), triangles: Vec::new(), cancel: &cancel };
+        f(&mut s).unwrap();
+        (s.points, s.triangles)
+    }
+
+    #[test]
+    fn ply_faces_text_and_binary() {
+        // a square as one quad (two triangles) and a triangle naming a vertex past the end
+        let src = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\n\
+                   element face 2\nproperty uchar flags\nproperty list uchar int vertex_indices\nend_header\n\
+                   0 0 0\n1 0 0\n1 1 0\n0 1 0\n7 4 0 1 2 3\n0 3 0 1 9\n";
+        let (pts, tris) = run_mesh(|s| ply(&mut Cursor::new(src), s).map(|_| ()));
+        assert_eq!(pts.len(), 4);
+        assert_eq!(tris, vec![[0, 1, 2], [0, 2, 3]]);
+        let mut b = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n\
+                      element normals_of_nothing 1\nproperty float q\nelement face 1\nproperty list uchar uint vertex_index\nend_header\n"
+            .to_vec();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(5.0f32.to_le_bytes());
+        b.push(3);
+        for i in [2u32, 1, 0] {
+            b.extend(i.to_le_bytes());
+        }
+        let (_, tris) = run_mesh(|s| ply(&mut Cursor::new(b), s).map(|_| ()));
+        assert_eq!(tris, vec![[2, 1, 0]]);
+    }
+
+    #[test]
+    fn a_broken_ply_face_count_is_an_error() {
+        let src = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n\
+                   element face 1\nproperty list uint int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n4000000000 0 1 2\n";
+        let cancel = AtomicBool::new(false);
+        let mut s = Sink { base: None, points: Vec::new(), triangles: Vec::new(), cancel: &cancel };
+        assert!(ply(&mut Cursor::new(src), &mut s).is_err());
+        let mut b = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
+                      element face 1\nproperty list uint uint vertex_indices\nend_header\n"
+            .to_vec();
+        b.extend([0u8; 12]);
+        b.extend(0xffff_fff0u32.to_le_bytes());
+        let mut s = Sink { base: None, points: Vec::new(), triangles: Vec::new(), cancel: &cancel };
+        assert!(ply(&mut Cursor::new(b), &mut s).is_err());
+    }
+
+    #[test]
+    fn stl_and_obj_keep_their_triangles() {
+        let ascii = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 1 1 0\nendloop\nendfacet\n\
+                     facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 1 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+        let (pts, tris) = run_mesh(|s| stl(&mut Cursor::new(ascii), ascii.len() as u64, s));
+        assert_eq!((pts.len(), tris.len()), (4, 2));
+        let src = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1/1/1 2/2/2 3/3/3 4/4/4\nf -4 -2 -1 # a comment\n";
+        let (pts, tris) = run_mesh(|s| obj(&mut Cursor::new(src), s).map(|_| ()));
+        assert_eq!(pts.len(), 4);
+        assert_eq!(tris, vec![[0, 1, 2], [0, 2, 3], [0, 2, 3]]);
     }
 
     #[test]
@@ -722,6 +1003,7 @@ mod tests {
         let imported = Imported {
             base: pts[0],
             points: pts.iter().map(|p| Point { pos: [p[0] as f32, p[1] as f32, 0.0], color: rgba([1, 2, 3]), normal: oct_encode([0.0, 0.0, 1.0]) }).collect(),
+            triangles: Vec::new(),
             has_color: true,
             has_normals: true,
             format: "test",
@@ -748,11 +1030,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_written_keeps_the_faces_of_its_points_kept() {
+        // a square of two triangles; delete one corner that only the first triangle uses
+        let src = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\n\
+                   element face 2\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n3 0 1 2\n3 0 2 3\n";
+        let dir = std::env::temp_dir().join(format!("vibecad-mesh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("square.ply");
+        std::fs::write(&f, src).unwrap();
+        let cancel = AtomicBool::new(false);
+        let cloud = super::super::build(read(&f, &AtomicU64::new(0), &cancel).unwrap(), &super::super::Progress::default()).unwrap();
+        assert_eq!(cloud.triangles.len(), 2);
+        assert!(!cloud.header.tri_chunks.is_empty());
+        let mut marks = super::super::marks::Marks::new(4);
+        let chunks = cloud.header.chunks.clone();
+        // the corner at (1, 0): only the first triangle uses it
+        marks.select(&cloud.points, &chunks, super::super::marks::Op::Replace, |_| true, |p| p.pos[0] > 0.0 && p.pos[1] < 0.0);
+        marks.delete_selected();
+        let out = dir.join("out.ply");
+        assert_eq!(write_ply(&out, &cloud, &marks, glam::DMat4::from_translation(cloud.origin())).unwrap(), 3);
+        let back = read(&out, &AtomicU64::new(0), &cancel).unwrap();
+        assert_eq!((back.points.len(), back.triangles.len()), (3, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn obj_vertices_with_colour() {
         let src = "# scan\nv 0 0 0 1 0 0\nvn 0 0 1\n  v\t1 1 1 0 1 0\nf 1 2 1\n";
         let mut colored = false;
         let pts = run(|s| {
-            colored = obj(&mut Cursor::new(src), s)?;
+            colored = obj(&mut Cursor::new(src), s)?.0;
             Ok(())
         });
         assert!(colored);

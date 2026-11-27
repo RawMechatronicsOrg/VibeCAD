@@ -37,8 +37,8 @@ For you:
   places too small to be meant, show each in the view, and name the feature and the sketch to
   mend.
 - **Scans beside the model.** Point clouds and scanned meshes (PLY, STL, OBJ, E57, XYZ/PTS)
-  of tens of millions of points, drawn with the model and placed like any object; FreeCAD
-  keeps only the file's path. Select points with a lasso or a click, delete them (undoably,
+  of tens of millions of points, drawn with the model and placed like any object, meshes as
+  their surfaces; FreeCAD keeps only the file's path. Select points with a lasso or a click, delete them (undoably,
   saved in the document, the file untouched), colour them by height or normal, save what is
   left as PLY.
 - **Large assemblies that open at once.** Boxes first, then the meshes, tessellated by several
@@ -430,25 +430,37 @@ feature on the way could not be checked whole.
   the points, and opens the document as before, the scan an empty object in its tree. The tree
   reply gives each scan its file (found again next to the document when the stored path is
   gone) and its placement, and the window reads the file itself, on a thread per scan
-  (`src/cloud`): PLY (text, binary either endian; colours and normals when it has them), STL
-  (text or binary; corners shared, area-weighted normals), the `v` lines of an OBJ, text lists
-  (XYZ, ASC, PTS, TXT, CSV: x y z, then colours or normals as the first line shows) and E57
-  (every scan of the file, placed by its pose, intensity as grey where there are no colours).
-  Lengths are millimetres, E57's metres. The points are centred (positions `f32` around an
-  `f64` origin), sorted along a Morton curve and cut into chunks of 32 768 neighbours, each
-  shuffled, so that any first part of a chunk is an even sample of it; points without normals
-  get the normal of the plane through their 12 nearest neighbours (a k-d tree), so every scan
-  is lit as a surface, from both sides. The result goes to a cache next to the mesh cache
-  (`scans`, 20 bytes a point), keyed by the file's path, size and time, so a scan read once
-  opens again in the time it takes to read the cache. On the GPU each scan is a few storage
+  (`src/cloud`): PLY (text, binary either endian; colours and normals when it has them, and
+  its faces), STL (text or binary; corners shared, area-weighted normals), OBJ (`v` lines and
+  `f` lines, `v/vt/vn` and negative indices), text lists (XYZ, ASC, PTS, TXT, CSV: x y z, then
+  colours or normals as the first line shows; read in 32 MB blocks parsed on every core) and
+  E57 (every scan of the file, placed by its pose, intensity as grey where there are no
+  colours). Faces of more than three corners are cut into triangles; a file whose faces leave
+  more than a tenth of its points out (a scan partly meshed) is read as a cloud. Lengths are millimetres,
+  E57's metres. The points are centred (positions `f32` around an `f64` origin), sorted along
+  a Morton curve (keys made once, the file's order breaking ties) and cut into chunks of
+  32 768 neighbours, each shuffled, so that any first part of a chunk is an even sample of it.
+  Points without normals take them from their mesh's faces (each corner the sum of its faces'
+  normals), or, in a cloud, from the plane through their 12 nearest neighbours: a k-d tree per
+  chunk over it and the chunks before and after it in that order, its points copied side by
+  side. So every scan is lit as a surface, from both sides. A mesh's triangles are renumbered
+  to the points' new order, sorted by their first corner and cut into chunks of 65 536 with
+  their boxes. The result goes to a cache next to the mesh cache (`scans`, 20 bytes a point
+  and 12 a triangle), keyed by the file's path, size and time, so a scan read once opens again
+  in the time it takes to read the cache. The status line says how long each stage of a first
+  reading took. On the GPU each scan is a few storage
   buffers of up to 128 MB, uploaded one per frame; every frame its chunks are culled against
   the view, and each visible chunk draws as many of its points as its size on screen needs
   (about one per 1.2 pixels across), as discs grown to cover the chunk, within a budget of
   12 million points a frame (`VIBECAD_POINT_BUDGET`) over all scans; points are depth-tested
-  with the model. A scan is placed by its own Placement and the parts it sits in, drawn while
+  with the model. A scanned mesh keeps all its points in one buffer, which its triangles index
+  (one index buffer); every frame its chunks of triangles in view are drawn whole, neighbouring
+  ones in one draw, lit by the points' normals, and a triangle with a deleted corner is dropped
+  in the fragment shader (a mesh with nothing deleted is drawn by a shader that never discards,
+  so hidden fragments are rejected early). SCAN → Surface off draws meshes as points too. A scan is placed by its own Placement and the parts it sits in, drawn while
   it and every group holding it are visible, lit while it is selected, and read again when its
   file changes (path, size or time) or turns up after being missing. The cache has a folder
-  per cache version (`scans/v2`), so builds of other versions keep theirs, and one reading per
+  per cache version (`scans/v3`), so builds of other versions keep theirs, and one reading per
   file: a new one replaces it, broken ones go, and past 16 GB in all the least recently opened
   go first.
 - **Working on points (SCAN tab).** Each point carries two marks, selected and deleted, two
@@ -469,7 +481,7 @@ feature on the way could not be checked whole.
   (a refused or undone change shows the document's mask again). Restore shows the points at
   once and sets an empty mask.
   Save as PLY writes the points left, in document coordinates (x, y, z as doubles), with
-  their normals and colours. How points are drawn (the file's colours, one colour, a ramp
+  their normals and colours, and a mesh's triangles whose corners are all left. How points are drawn (the file's colours, one colour, a ramp
   over the scan's height, or the direction of their normals; lit or flat; their size) is a
   setting kept with the others.
 - **Colours and visibility** live in `GuiDocument.xml`, which a headless FreeCAD neither reads
@@ -657,17 +669,23 @@ zoomed view. It also runs on other documents, where the `Pad` steps just report 
 
 - Scans: every point of a scan is held in memory (about 20 bytes a point, twice that while it is
   first read and sorted) and on the GPU; a scan larger than the GPU's memory is not shown, and
-  points are not streamed from disk. Measured: 30 million points (a 343 MB PLY) read, sorted,
-  given normals and cached in 7.6 s on 16 cores, then from the cache in 0.1 s. Text files are
-  read on one thread. Without the point tool a click passes through a scan to the model (a
+  points are not streamed from disk. Measured on 16 cores, without the cache: 30 million points
+  of a 343 MB binary PLY without normals in 4.3 s (read 0.6, sort 0.2, normals 3.4; before:
+  6.1 s, sort 1.5 and normals 4.0); 5 million lines of XYZ in 1.0 s (read 0.2, before 0.5); a
+  mesh of 1.5 million points and 3 million triangles in 0.23 s, its normals from the faces in
+  13 ms. From the cache: 0.1 s for the 30 million. Fitting normals to a cloud is most of a
+  first reading: a nearest-neighbour query costs about 0.9 µs. A scanned mesh is drawn whole,
+  with no level of detail, and one whose points pass the GPU's largest storage buffer or 1 GB
+  (made in one frame) is shown as points. Where a deleted corner's triangles meet a kept one,
+  a pixel of their shared edge may stay. Without the point tool a click passes through a scan to the model (a
   scan is selected in the tree), and the lasso takes the points behind others too. The
   selection is not undone by Ctrl+Z (deleting is). A saved mask names points by their place
   in the cache, so a VibeCAD that orders points differently (another cache version), or a
   file changed since, shows every point and says so. Scans are not in the MCP tools yet. The points stay
   in memory after they are on the GPU (the next steps, fitting shapes to them, read them). A
   scan far from the origin keeps its points' spacing (its transform is composed in `f64`),
-  but the camera is `f32`, so orbiting a scan millions of millimetres out steps. LAS/LAZ and
-  OBJ's normals are not read; an E57's normals extension is not read either (normals are
+  but the camera is `f32`, so orbiting a scan millions of millimetres out steps. LAS/LAZ, texture
+  coordinates and OBJ's normals are not read; an E57's normals extension is not read either (normals are
   fitted). Text columns are guessed from the first line of numbers.
 - The `degenerate` validator does not find a wall or a gap between two faces that share a
   corner (away from the edge they meet at), a face that comes close to itself unless it is round

@@ -333,7 +333,10 @@ fn scan_groups(ui: &mut egui::Ui, out: &mut Vec<Action>, s: &ScanRibbon, has_doc
                 })
                 .response
                 .on_hover_text("How points are coloured: the file's colours, one colour, a ramp from the scan's lowest point to its highest, or the direction of their normals");
-            ui.checkbox(&mut d.lit, "Lit").on_hover_text("Shade points as a surface by their normals; off, each shows its colour flat");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.lit, "Lit").on_hover_text("Shade points as a surface by their normals; off, each shows its colour flat");
+                ui.checkbox(&mut d.surface, "Surface").on_hover_text("Draw scanned meshes (PLY, STL, OBJ with faces) as their triangles; off, as their points");
+            });
         });
         ui.vertical(|ui| {
             ui.add_space(12.0);

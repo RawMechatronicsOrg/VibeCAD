@@ -394,6 +394,25 @@ fn height_ramp(t: f32) -> vec3<f32> {
     return mix(stops[i], stops[i + 1u], x - f32(i));
 }
 
+// A scan point's colour: by the display's mode, tinted when its scan or the point is selected.
+fn scan_color(p: CPoint, pos: vec4<f32>, n: vec3<f32>, mark: u32) -> vec3<f32> {
+    var color = cu.color.rgb;
+    switch cu.flags.z {
+        case 0u: { color = select(cu.color.rgb, unpack4x8unorm(p.color).rgb, cu.flags.x != 0u); }
+        case 2u: { color = height_ramp((dot(cu.zrow, pos) - cu.ramp.x) / max(cu.ramp.y - cu.ramp.x, 1e-6)); }
+        // Fitted normals face either way: their direction, not their sense.
+        case 3u: { color = abs(normalize(n)) * 0.8 + 0.15; }
+        default: {}
+    }
+    if (cu.flags.y != 0u) {
+        color = mix(color, vec3<f32>(0.35, 0.85, 0.45), 0.35);
+    }
+    if ((mark & 1u) != 0u) {
+        color = vec3<f32>(1.0, 0.55, 0.08);
+    }
+    return color;
+}
+
 @vertex
 fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) chunk: u32) -> POut {
     var corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
@@ -413,19 +432,7 @@ fn vs_point(@builtin(vertex_index) vi: u32, @builtin(instance_index) chunk: u32)
     o.clip = vec4<f32>(clip.xy + c * chunk_sizes[chunk] * cu.ramp.z / u.view.xy * clip.w, clip.zw);
     o.corner = c;
     let n = mat3x3<f32>(cu.normal[0].xyz, cu.normal[1].xyz, cu.normal[2].xyz) * oct_decode(p.normal);
-    switch cu.flags.z {
-        case 0u: { o.color = select(cu.color.rgb, unpack4x8unorm(p.color).rgb, cu.flags.x != 0u); }
-        case 2u: { o.color = height_ramp((dot(cu.zrow, pos) - cu.ramp.x) / max(cu.ramp.y - cu.ramp.x, 1e-6)); }
-        // Fitted normals face either way: their direction, not their sense.
-        case 3u: { o.color = abs(normalize(n)) * 0.8 + 0.15; }
-        default: { o.color = cu.color.rgb; }
-    }
-    if (cu.flags.y != 0u) {
-        o.color = mix(o.color, vec3<f32>(0.35, 0.85, 0.45), 0.35);
-    }
-    if ((mark & 1u) != 0u) {
-        o.color = vec3<f32>(1.0, 0.55, 0.08);
-    }
+    o.color = scan_color(p, pos, n, mark);
     o.normal = n;
     o.lit = cu.flags.w;
     return o;
@@ -442,6 +449,56 @@ fn fs_point(v: POut) -> @location(0) vec4<f32> {
     var n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v.normal), dot(v.normal, v.normal) > 1e-20);
     let to_eye = -u.light.xyz;
     // A fitted normal may face either way.
+    n = select(n, -n, dot(n, to_eye) < 0.0);
+    return vec4<f32>(shade(v.color, n, to_eye), 1.0);
+}
+
+// A scanned mesh: its triangles, indexed into its scan's points (one buffer group holds them all).
+struct MOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    // 1 at a deleted corner: a triangle touching one is dropped.
+    @location(2) gone: f32,
+    @location(3) @interpolate(flat) lit: u32,
+};
+
+@vertex
+fn vs_mesh(@builtin(vertex_index) i: u32) -> MOut {
+    let p = cloud_points[i];
+    let mark = (point_marks[i / 16u] >> ((i % 16u) * 2u)) & 3u;
+    let pos = vec4<f32>(p.x, p.y, p.z, 1.0);
+    var o: MOut;
+    o.clip = cu.mvp * pos;
+    let n = mat3x3<f32>(cu.normal[0].xyz, cu.normal[1].xyz, cu.normal[2].xyz) * oct_decode(p.normal);
+    o.color = scan_color(p, pos, n, mark);
+    o.normal = n;
+    o.gone = select(0.0, 1.0, (mark & 2u) != 0u);
+    o.lit = cu.flags.w;
+    return o;
+}
+
+// A mesh with deleted corners: their triangles go. A fragment shader that may discard keeps the
+// GPU from rejecting hidden fragments early, so a mesh with none deleted uses fs_mesh_whole.
+@fragment
+fn fs_mesh(v: MOut) -> @location(0) vec4<f32> {
+    if (v.gone > 0.0) {
+        discard;
+    }
+    return mesh_color(v);
+}
+
+@fragment
+fn fs_mesh_whole(v: MOut) -> @location(0) vec4<f32> {
+    return mesh_color(v);
+}
+
+fn mesh_color(v: MOut) -> vec4<f32> {
+    if (v.lit == 0u) {
+        return vec4<f32>(v.color, 1.0);
+    }
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v.normal), dot(v.normal, v.normal) > 1e-20);
+    let to_eye = -u.light.xyz;
     n = select(n, -n, dot(n, to_eye) < 0.0);
     return vec4<f32>(shade(v.color, n, to_eye), 1.0);
 }
@@ -606,6 +663,8 @@ pub struct Stats {
     pub drawn_instances: u32,
     pub drawn_triangles: u64,
     pub drawn_points: u64,
+    /// Triangles of scanned meshes drawn.
+    pub drawn_scan_triangles: u64,
 }
 
 /// Points drawn per frame at most, over all scans; `VIBECAD_POINT_BUDGET` sets another.
@@ -659,17 +718,20 @@ impl ScanColor {
 
 /// How scans are drawn: for all of them, kept with the settings.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ScanDisplay {
     pub color: ScanColor,
     /// Lit as a surface by their normals, or flat.
     pub lit: bool,
     /// The points' width, times.
     pub size: f32,
+    /// Scanned meshes as their triangles; off, as their points.
+    pub surface: bool,
 }
 
 impl Default for ScanDisplay {
     fn default() -> Self {
-        ScanDisplay { color: ScanColor::File, lit: true, size: 1.0 }
+        ScanDisplay { color: ScanColor::File, lit: true, size: 1.0, surface: true }
     }
 }
 
@@ -717,6 +779,20 @@ struct GpuCloud {
     draws: Vec<(u32, u32, u32)>,
     /// The marks of all its points, two bits each (see cloud::marks).
     marks: Vec<u32>,
+    /// Some point is deleted.
+    deleted: bool,
+    /// A scanned mesh, when all its points fit one buffer group.
+    mesh: Option<ScanMesh>,
+}
+
+/// A scanned mesh on the GPU: its triangles' corners, indices into the scan's points.
+struct ScanMesh {
+    /// Uploaded with the points.
+    index: Option<wgpu::Buffer>,
+    /// (first triangle, triangles, box) per chunk of `cloud::TRI_CHUNK`.
+    chunks: Vec<(u32, u32, Vec3, Vec3)>,
+    /// This frame: ranges of indices to draw, neighbouring chunks in view joined.
+    draws: Vec<Range<u32>>,
 }
 
 pub struct Renderer {
@@ -730,6 +806,8 @@ pub struct Renderer {
     edge_pipeline: wgpu::RenderPipeline,
     box_pipeline: wgpu::RenderPipeline,
     point_pipeline: wgpu::RenderPipeline,
+    /// Scanned meshes: with deleted corners, and whole.
+    mesh_pipelines: [wgpu::RenderPipeline; 2],
     cloud_layout: wgpu::BindGroupLayout,
     /// Group 0 for draws that use the uniforms only (background, grid, scans).
     base_bind: wgpu::BindGroup,
@@ -1015,6 +1093,24 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // Scanned meshes: the same bindings, the points pulled by the triangles' indices.
+        let mesh_pipelines = ["fs_mesh", "fs_mesh_whole"].map(|fs| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scan meshes"),
+            layout: Some(&point_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_mesh"), compilation_options: Default::default(), buffers: &[] },
+            primitive: triangles((None, wgpu::FrontFace::Ccw)),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: Default::default(), targets: &color_target }),
+            multiview_mask: None,
+            cache: None,
+        }));
         let dummy = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let cube = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vibecad box"),
@@ -1043,6 +1139,7 @@ impl Renderer {
             edge_pipeline,
             box_pipeline,
             point_pipeline,
+            mesh_pipelines,
             cloud_layout,
             base_bind,
             clouds: HashMap::new(),
@@ -1226,15 +1323,34 @@ impl Renderer {
         }
     }
 
-    /// Keep a scan on the GPU under `key`; its points go up a buffer group per frame.
-    pub fn add_cloud(&mut self, key: u64, cloud: Arc<Cloud>) -> Result<(), String> {
+    /// Keep a scan on the GPU under `key`; its points go up a buffer group per frame. A scanned
+    /// mesh keeps its points in one group, which its triangles index; one too big for that is
+    /// drawn as points, and the returned note says so.
+    pub fn add_cloud(&mut self, key: u64, cloud: Arc<Cloud>) -> Result<Option<String>, String> {
         if let Some(why) = &self.unsupported {
             return Err(why.clone());
         }
         let limits = self.device.limits();
         let point = size_of::<cloud::Point>() as u64;
-        let max = POINT_GROUP_BYTES.min(limits.max_buffer_size).min(limits.max_storage_buffer_binding_size as u64);
-        let group_points = ((max / point) as usize / cloud::CHUNK * cloud::CHUNK).max(cloud::CHUNK);
+        let max = POINT_GROUP_BYTES.min(limits.max_buffer_size).min(limits.max_storage_buffer_binding_size);
+        let mut group_points = ((max / point) as usize / cloud::CHUNK * cloud::CHUNK).max(cloud::CHUNK);
+        let mut note = None;
+        let mesh = if cloud.triangles.is_empty() {
+            None
+        } else {
+            // At most 1 GB in one go: a buffer is made in one frame.
+            let whole = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size).min(1 << 30);
+            let points = cloud.points.len() as u64 * point;
+            let indices = cloud.triangles.len() as u64 * 12;
+            if points <= whole && indices <= limits.max_buffer_size.min(1 << 30) && cloud.triangles.len() as u64 * 3 <= u32::MAX as u64 {
+                group_points = cloud.points.len().div_ceil(cloud::CHUNK).max(1) * cloud::CHUNK;
+                let chunks = cloud.header.tri_chunks.iter().map(|c| (c.start, c.count, Vec3::from(c.lo), Vec3::from(c.hi))).collect();
+                Some(ScanMesh { index: None, chunks, draws: Vec::new() })
+            } else {
+                note = Some(format!("its mesh needs {} MB of points in one buffer and this GPU allows {} MB: shown as points", points >> 20, whole >> 20));
+                None
+            }
+        };
         let chunks: Vec<GpuChunk> = cloud
             .header
             .chunks
@@ -1261,6 +1377,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let gpu = GpuCloud {
+            deleted: false,
+            mesh,
             marks: vec![0; cloud.points.len().div_ceil(16).max(1)],
             has_color: cloud.header.has_color,
             source: Some(cloud),
@@ -1273,7 +1391,7 @@ impl Renderer {
             draws: Vec::new(),
         };
         self.clouds.insert(key, gpu);
-        Ok(())
+        Ok(note)
     }
 
     pub fn remove_cloud(&mut self, key: u64) {
@@ -1285,6 +1403,7 @@ impl Renderer {
         let Some(c) = self.clouds.get_mut(&key) else { return };
         let n = words.len().min(c.marks.len());
         c.marks[..n].copy_from_slice(&words[..n]);
+        c.deleted = c.marks.iter().any(|w| w & 0xAAAA_AAAA != 0);
         for g in &c.groups {
             let end = (g.first + c.group_points / 16).min(c.marks.len());
             if g.first < end {
@@ -1301,7 +1420,9 @@ impl Renderer {
     /// Bytes of scan points on the GPU.
     pub fn cloud_bytes(&self) -> u64 {
         let point = size_of::<cloud::Point>() as u64;
-        self.clouds.values().map(|c| c.chunks.iter().filter(|ch| (ch.group as usize) < c.groups.len()).map(|ch| ch.count as u64 * point).sum::<u64>()).sum()
+        let points: u64 = self.clouds.values().map(|c| c.chunks.iter().filter(|ch| (ch.group as usize) < c.groups.len()).map(|ch| ch.count as u64 * point).sum::<u64>()).sum();
+        let indices: u64 = self.clouds.values().filter_map(|c| c.mesh.as_ref()?.index.as_ref()).map(|b| b.size()).sum();
+        points + indices
     }
 
     /// One buffer group of one scan, so a big scan comes in over frames instead of freezing one.
@@ -1336,6 +1457,15 @@ impl Renderer {
             ],
         });
         c.groups.push(CloudGroup { bind, _points: points, marks, first });
+        if let Some(m) = c.mesh.as_mut()
+            && m.index.is_none()
+        {
+            m.index = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vibecad scan triangles"),
+                contents: bytemuck::cast_slice(&src.triangles),
+                usage: wgpu::BufferUsages::INDEX,
+            }));
+        }
         if range.end >= src.points.len() {
             c.source = None;
         }
@@ -1354,11 +1484,35 @@ impl Renderer {
         let mut spans: Vec<(u64, usize, f32)> = Vec::new();
         for c in self.clouds.values_mut() {
             c.draws.clear();
+            if let Some(m) = c.mesh.as_mut() {
+                m.draws.clear();
+            }
         }
+        self.stats.drawn_scan_triangles = 0;
         for d in &f.clouds {
             let Some(c) = self.clouds.get_mut(&d.key) else { continue };
             let mvp = (vp.as_dmat4() * d.model).as_mat4();
             let frustum = Frustum::new(mvp);
+            if f.scan_display.surface
+                && let Some(m) = c.mesh.as_mut()
+            {
+                // A mesh draws its triangles in view, whole; no level of detail.
+                if c.groups.is_empty() || m.index.is_none() {
+                    continue;
+                }
+                for &(start, count, lo, hi) in &m.chunks {
+                    if !frustum.intersects(lo, hi) {
+                        continue;
+                    }
+                    let r = start * 3..(start + count) * 3;
+                    match m.draws.last_mut() {
+                        Some(last) if last.end == r.start => last.end = r.end,
+                        _ => m.draws.push(r),
+                    }
+                    self.stats.drawn_scan_triangles += count as u64;
+                }
+                continue;
+            }
             for (k, ch) in c.chunks.iter().enumerate() {
                 if ch.group as usize >= c.groups.len() || ch.count == 0 || !frustum.intersects(ch.lo, ch.hi) {
                     continue;
@@ -1415,6 +1569,20 @@ impl Renderer {
     }
 
     fn draw_clouds(&self, pass: &mut wgpu::RenderPass<'_>, f: &Frame) {
+        for d in &f.clouds {
+            let Some(c) = self.clouds.get(&d.key) else { continue };
+            let Some((m, index)) = c.mesh.as_ref().and_then(|m| Some((m, m.index.as_ref()?))) else { continue };
+            if m.draws.is_empty() {
+                continue;
+            }
+            pass.set_pipeline(&self.mesh_pipelines[!c.deleted as usize]);
+            pass.set_bind_group(0, &self.base_bind, &[]);
+            pass.set_bind_group(1, &c.groups[0].bind, &[]);
+            pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+            for r in &m.draws {
+                pass.draw_indexed(r.clone(), 0, 0..1);
+            }
+        }
         let mut set = false;
         for d in &f.clouds {
             let Some(c) = self.clouds.get(&d.key) else { continue };

@@ -6,7 +6,9 @@
 //! a Morton curve and cut into chunks of `CHUNK` neighbouring points, each chunk shuffled. Any
 //! first part of a chunk is then an even sample of it, so the view draws as many of a chunk's
 //! points as its size on screen needs, and no level-of-detail copies are kept. Points without
-//! normals get them from their nearest neighbours, so every scan can be lit as a surface.
+//! normals get them from the faces of their mesh, or else from their nearest neighbours, so
+//! every scan can be lit as a surface. A mesh keeps its triangles, renumbered to that order and
+//! cut into chunks of `TRI_CHUNK` for culling.
 //!
 //! Positions are `f32` relative to the scan's centre (`origin`, in `f64`), so a part far from
 //! the origin of its scanner keeps sub-micrometre steps.
@@ -29,11 +31,13 @@ pub mod marks;
 
 /// Points per chunk: the unit of culling and of level of detail.
 pub const CHUNK: usize = 1 << 15;
+/// Triangles per chunk of a mesh: the unit of culling.
+pub const TRI_CHUNK: usize = 1 << 16;
 /// Neighbours a normal is fitted to.
 const NORMAL_NEIGHBOURS: usize = 12;
 /// Bumped whenever the cache's layout or the order of its points changes: saved masks of
 /// deleted points (see `marks`) name points by their place in that order.
-pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_VERSION: u32 = 3;
 /// Scan caches past this many bytes in all are dropped, least recently used first.
 const CACHE_LIMIT: u64 = 16 << 30;
 const MAGIC: &[u8; 8] = b"VIBESCAN";
@@ -74,14 +78,24 @@ pub struct Header {
     /// The normals were fitted here, not read from the file.
     pub normals_estimated: bool,
     pub chunks: Vec<Chunk>,
+    /// Triangles of a mesh (0 for a point cloud), and their chunks: `start` and `count` in
+    /// triangles, the box of their corners.
+    #[serde(default)]
+    pub triangles: u64,
+    #[serde(default)]
+    pub tri_chunks: Vec<Chunk>,
 }
 
 pub struct Cloud {
     pub header: Header,
     /// In chunk order.
     pub points: Vec<Point>,
+    /// A mesh's triangles, as indices into `points`, in chunks of `TRI_CHUNK`.
+    pub triangles: Vec<[u32; 3]>,
     pub from_cache: bool,
     pub load_ms: f64,
+    /// Milliseconds each stage of the load took, in order.
+    pub timings: Vec<(&'static str, f64)>,
 }
 
 impl Cloud {
@@ -153,15 +167,21 @@ pub fn load(path: &Path, cache: Option<&Path>, progress: &Progress) -> Result<Cl
         c.load_ms = started.elapsed().as_secs_f64() * 1e3;
         return Ok(c);
     }
+    let t = Instant::now();
     let imported = formats::read(path, &progress.read, &progress.cancel)?;
+    let read_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut cloud = build(imported, progress)?;
+    cloud.timings.insert(0, ("read", read_ms));
     cloud.header.source_len = meta.len();
     cloud.header.source_mtime_ns = mtime;
     cloud.header.source = canonical(path);
     if let Some(f) = &cache_file {
         progress.stage.store(3, std::sync::atomic::Ordering::Relaxed);
         // A cache that cannot be written only costs the next load its time.
-        match write_cache(f, &cloud) {
+        let t = Instant::now();
+        let written = write_cache(f, &cloud);
+        cloud.timings.push(("cache", t.elapsed().as_secs_f64() * 1e3));
+        match written {
             Ok(()) => prune(f, &cloud.header.source, CACHE_LIMIT),
             Err(e) => eprintln!("scan cache {}: {e:#}", f.display()),
         }
@@ -197,32 +217,109 @@ impl Hasher for Fnv {
     }
 }
 
-/// Centre the points, sort them into chunks, shuffle each chunk, fit missing normals.
+/// Centre the points, sort them into chunks, shuffle each chunk, fit missing normals; renumber
+/// a mesh's triangles to the new order.
 pub fn build(imported: formats::Imported, progress: &Progress) -> Result<Cloud> {
     use std::sync::atomic::Ordering::Relaxed;
-    let formats::Imported { base, mut points, has_color, has_normals, format } = imported;
+    let formats::Imported { base, mut points, triangles, has_color, has_normals, format } = imported;
     progress.stage.store(1, Relaxed);
+    let mut timings = Vec::new();
+    let mut t = Instant::now();
+    let mut lap = |name: &'static str, timings: &mut Vec<(&'static str, f64)>| {
+        timings.push((name, t.elapsed().as_secs_f64() * 1e3));
+        t = Instant::now();
+    };
+    let n = points.len();
+    // A file with a few faces among many points (a scan partly meshed) is taken as a cloud: its
+    // other points would have no faces to be drawn by or to take normals from.
+    let mut triangles = triangles;
+    if !triangles.is_empty() {
+        let mut used = vec![false; n];
+        for &v in triangles.iter().flatten() {
+            used[v as usize] = true;
+        }
+        if used.iter().filter(|u| **u).count() < n - n / 10 {
+            triangles = Vec::new();
+        }
+    }
+    // A mesh without normals takes them from its faces: exact, and far quicker than fitting.
+    let from_faces = !has_normals && !triangles.is_empty();
+    if from_faces {
+        face_normals(&mut points, &triangles);
+        lap("normals", &mut timings);
+    }
     let (lo, hi) = bounds(&points);
     let centre = (lo + hi) * 0.5;
     let origin = DVec3::from(base) + centre.as_dvec3();
     points.par_iter_mut().for_each(|p| p.pos = (Vec3::from(p.pos) - centre).into());
     let (lo, hi) = (lo - centre, hi - centre);
-    // Morton order over the cube around the points.
+    // Morton order over the cube around the points, keys made once. Points of one cell keep the
+    // file's order, so a file always gives the same order: a saved mask names points by it.
     let side = (hi - lo).max_element().max(1e-9);
     let scale = ((1u32 << 21) - 1) as f32 / side;
-    // Points of one cell are ordered by all they hold, so the order is the same on every
-    // reading: a saved mask names points by it.
-    points.par_sort_unstable_by_key(|p| (morton(((Vec3::from(p.pos) - lo) * scale).as_uvec3().to_array()), p.pos.map(f32::to_bits), p.color, p.normal));
-    points.par_chunks_mut(CHUNK).enumerate().for_each(|(k, c)| shuffle(c, k as u64));
+    let mut keys: Vec<(u64, u32)> = points.par_iter().enumerate().map(|(i, p)| (morton(((Vec3::from(p.pos) - lo) * scale).as_uvec3().to_array()), i as u32)).collect();
+    // The intermediate arrays below are dropped as soon as they are used: at 30 million points
+    // each is hundreds of megabytes.
+    keys.par_sort_unstable();
+    let order: Vec<u32> = keys.into_par_iter().map(|k| k.1).collect();
+    lap("sort", &mut timings);
     if progress.cancel.load(Relaxed) {
         bail!("cancelled");
     }
-    if !has_normals {
+    let fitted = if has_normals || from_faces {
+        None
+    } else {
         progress.stage.store(2, Relaxed);
-        estimate_normals(&mut points, &progress.cancel);
+        let fitted = estimate_normals(&points, &order, &progress.cancel);
+        lap("normals", &mut timings);
         if progress.cancel.load(Relaxed) {
             bail!("cancelled");
         }
+        Some(fitted)
+    };
+    // Each chunk of the sorted order, shuffled: `perm[j]` is the sorted place of the point that
+    // goes to place j.
+    let mut perm: Vec<u32> = (0..n as u32).collect();
+    perm.par_chunks_mut(CHUNK).enumerate().for_each(|(k, c)| shuffle(c, k as u64));
+    let source = points;
+    let points: Vec<Point> = perm
+        .par_iter()
+        .map(|&s| {
+            let mut p = source[order[s as usize] as usize];
+            if let Some(f) = &fitted {
+                p.normal = f[s as usize];
+            }
+            p
+        })
+        .collect();
+    drop(source);
+    drop(fitted);
+    let triangles = if triangles.is_empty() {
+        triangles
+    } else {
+        // Where each point of the file went.
+        let mut at = vec![0u32; n];
+        for (j, &s) in perm.iter().enumerate() {
+            at[order[s as usize] as usize] = j as u32;
+        }
+        drop((order, perm));
+        let mut triangles = triangles;
+        triangles.par_iter_mut().for_each(|t| *t = t.map(|v| at[v as usize]));
+        drop(at);
+        // Triangles near each other in the order of their points, for chunks that cull well.
+        triangles.par_sort_unstable_by_key(|t| (t[0].min(t[1]).min(t[2]), t[0], t[1], t[2]));
+        triangles
+    };
+    let tri_chunks: Vec<Chunk> = triangles
+        .par_chunks(TRI_CHUNK)
+        .enumerate()
+        .map(|(k, c)| {
+            let (lo, hi) = c.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(a, b), &v| (a.min(Vec3::from(points[v as usize].pos)), b.max(Vec3::from(points[v as usize].pos))));
+            Chunk { start: (k * TRI_CHUNK) as u32, count: c.len() as u32, lo: lo.into(), hi: hi.into() }
+        })
+        .collect();
+    if !triangles.is_empty() {
+        lap("mesh", &mut timings);
     }
     let chunks = points
         .par_chunks(CHUNK)
@@ -245,8 +342,23 @@ pub fn build(imported: formats::Imported, progress: &Progress) -> Result<Cloud> 
         has_normals: true,
         normals_estimated: !has_normals,
         chunks,
+        triangles: triangles.len() as u64,
+        tri_chunks,
     };
-    Ok(Cloud { header, points, from_cache: false, load_ms: 0.0 })
+    Ok(Cloud { header, points, triangles, from_cache: false, load_ms: 0.0, timings })
+}
+
+/// Each corner's normal: the sum of its faces' normals, each as long as twice its area.
+fn face_normals(points: &mut [Point], triangles: &[[u32; 3]]) {
+    let mut sum = vec![Vec3::ZERO; points.len()];
+    for t in triangles {
+        let [a, b, c] = t.map(|v| Vec3::from(points[v as usize].pos));
+        let n = (b - a).cross(c - a);
+        for v in t {
+            sum[*v as usize] += n;
+        }
+    }
+    points.par_iter_mut().zip(sum).for_each(|(p, n)| p.normal = oct_encode(if n.length_squared() > 0.0 { n.to_array() } else { [0.0, 0.0, 1.0] }));
 }
 
 fn bounds(points: &[Point]) -> (Vec3, Vec3) {
@@ -271,7 +383,7 @@ fn morton(c: [u32; 3]) -> u64 {
 }
 
 /// Fisher-Yates with a fixed seed per chunk, so the same file always gives the same cache.
-fn shuffle(c: &mut [Point], seed: u64) {
+fn shuffle<T>(c: &mut [T], seed: u64) {
     let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     for i in (1..c.len()).rev() {
         s ^= s << 13;
@@ -281,22 +393,32 @@ fn shuffle(c: &mut [Point], seed: u64) {
     }
 }
 
-/// The normal of the plane through each point's nearest neighbours. Which way it faces is not
-/// known; the view lights both sides alike.
-fn estimate_normals(points: &mut [Point], cancel: &AtomicBool) {
-    let tree = kd::KdTree::build(points.par_iter().map(|p| p.pos));
-    let normals: Vec<u32> = points
-        .par_iter()
-        .map_init(Vec::new, |near, p| {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return 0; // dropped with the scan
-            }
-            tree.nearest(p.pos, NORMAL_NEIGHBOURS, near);
-            let n = plane_normal(near.iter().map(|&(_, i)| Vec3::from(points[i as usize].pos)));
-            oct_encode(n.unwrap_or(Vec3::Z).to_array())
-        })
-        .collect();
-    points.par_iter_mut().zip(normals).for_each(|(p, n)| p.normal = n);
+/// The normal of the plane through each point's nearest neighbours, by sorted place. Which way it
+/// faces is not known; the view lights both sides alike. The neighbours are looked for chunk by
+/// chunk of the sorted order, among that chunk's points and those of the chunks before and after
+/// it: a tree that small stays in the cache, and a point's neighbours on a surface are nearly
+/// always there (at the edge of a chunk, those on one side of it fit the same plane).
+fn estimate_normals(points: &[Point], order: &[u32], cancel: &AtomicBool) -> Vec<u32> {
+    let n = order.len();
+    let mut out = vec![0u32; n];
+    out.par_chunks_mut(CHUNK).enumerate().for_each(|(k, out)| {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return; // dropped with the scan
+        }
+        let from = k.saturating_sub(1) * CHUNK;
+        let to = ((k + 2) * CHUNK).min(n);
+        // The neighbourhood's points side by side: the points themselves are in the file's order,
+        // and looking each neighbour up there misses the cache every time.
+        let local: Vec<[f32; 3]> = (from..to).map(|j| points[order[j] as usize].pos).collect();
+        let tree = kd::KdTree::build(local.par_iter().copied());
+        let mut near = Vec::with_capacity(NORMAL_NEIGHBOURS);
+        for (i, o) in out.iter_mut().enumerate() {
+            tree.nearest(local[k * CHUNK + i - from], NORMAL_NEIGHBOURS, &mut near);
+            let nrm = plane_normal(near.iter().map(|&(_, id)| Vec3::from(local[id as usize])));
+            *o = oct_encode(nrm.unwrap_or(Vec3::Z).to_array());
+        }
+    });
+    out
 }
 
 /// The direction of least spread of these points: the smallest eigenvector of their covariance.
@@ -383,6 +505,7 @@ fn write_cache(path: &Path, c: &Cloud) -> Result<()> {
         w.write_all(&(header.len() as u64).to_le_bytes())?;
         w.write_all(&header)?;
         w.write_all(bytemuck::cast_slice(&c.points))?;
+        w.write_all(bytemuck::cast_slice(&c.triangles))?;
         w.flush()?;
     }
     std::fs::rename(&tmp, path)?;
@@ -394,6 +517,19 @@ fn write_cache(path: &Path, c: &Cloud) -> Result<()> {
 /// in `limit`. A cache that cannot be opened now (another program holds it) is left alone.
 fn prune(written: &Path, source: &str, limit: u64) {
     let Some(dir) = written.parent() else { return };
+    // Caches of other versions, beside this version's folder: no build reads them any more
+    // than this one would.
+    if let (Some(root), Some(own)) = (dir.parent(), dir.file_name())
+        && let Ok(versions) = std::fs::read_dir(root)
+    {
+        for v in versions.flatten() {
+            let name = v.file_name();
+            let old = name.to_str().is_some_and(|s| s.len() > 1 && s.starts_with('v') && s[1..].bytes().all(|b| b.is_ascii_digit()));
+            if old && name != own && v.path().is_dir() {
+                let _ = std::fs::remove_dir_all(v.path());
+            }
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let day = std::time::Duration::from_secs(24 * 3600);
     let mut kept: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
@@ -453,12 +589,33 @@ fn header_of(r: &mut impl Read) -> Result<Header> {
 }
 
 fn read_cache(path: &Path) -> Result<Cloud> {
-    let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut r = BufReader::with_capacity(1 << 20, file);
     let header = header_of(&mut r)?;
     let n = header.chunks.last().map_or(0, |c| c.start as usize + c.count as usize);
+    // What the header promises must be in the file, before any of it is allocated.
+    if n as u64 * size_of::<Point>() as u64 + header.triangles * 12 > len {
+        bail!("scan cache shorter than its header says");
+    }
+    let mut next = 0u64;
+    for c in &header.tri_chunks {
+        if c.start as u64 != next || c.count as usize > TRI_CHUNK {
+            bail!("scan cache with broken triangle chunks");
+        }
+        next += c.count as u64;
+    }
+    if next != header.triangles {
+        bail!("scan cache with broken triangle chunks");
+    }
     let mut points = vec![Point::zeroed(); n];
     r.read_exact(bytemuck::cast_slice_mut(&mut points))?;
-    Ok(Cloud { header, points, from_cache: true, load_ms: 0.0 })
+    let mut triangles = vec![[0u32; 3]; header.triangles as usize];
+    r.read_exact(bytemuck::cast_slice_mut(&mut triangles))?;
+    if triangles.iter().flatten().any(|&v| v as usize >= n) {
+        bail!("scan cache with a triangle past its points");
+    }
+    Ok(Cloud { header, points, triangles, from_cache: true, load_ms: 0.0, timings: Vec::new() })
 }
 
 /// How many of a chunk's `n` points to draw when its box spans `px` pixels on screen, and how
@@ -490,7 +647,7 @@ mod tests {
             .iter()
             .map(|p| Point { pos: [(p[0] - base[0]) as f32, (p[1] - base[1]) as f32, (p[2] - base[2]) as f32], color: 0, normal: oct_encode([0.0, 0.0, 1.0]) })
             .collect();
-        formats::Imported { base, points, has_color: false, has_normals: normals, format: "test" }
+        formats::Imported { base, points, triangles: Vec::new(), has_color: false, has_normals: normals, format: "test" }
     }
 
     #[test]
@@ -529,6 +686,31 @@ mod tests {
         // chunks are neighbourhoods: together they are not much bigger than the grid
         let area: f32 = h.chunks.iter().map(|c| (c.hi[0] - c.lo[0]) * (c.hi[1] - c.lo[1])).sum();
         assert!(area < 30.0 * 30.0 * 2.0, "{area}");
+    }
+
+    #[test]
+    fn normals_fitted_chunk_by_chunk_follow_a_curved_surface() {
+        // 200 000 points on a sphere of radius 50 with 0.02 of noise: the true normal is radial
+        let mut s = 7u64;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let pts: Vec<[f64; 3]> = (0..200_000)
+            .map(|_| {
+                let (z, a) = (2.0 * r() - 1.0, std::f64::consts::TAU * r());
+                let k = (1.0 - z * z).sqrt();
+                let rad = 50.0 + 0.02 * (r() - 0.5);
+                [rad * k * a.cos(), rad * k * a.sin(), rad * z]
+            })
+            .collect();
+        let c = build(imported(pts, false), &Progress::default()).unwrap();
+        let o = c.origin().as_vec3();
+        let bad = c.points.iter().filter(|p| oct_decode(p.normal).dot((Vec3::from(p.pos) + o).normalize()).abs() < 10f32.to_radians().cos()).count();
+        // chunk borders cost almost nothing
+        assert!(bad * 1000 < c.points.len(), "{bad} of {} normals more than 10 degrees off", c.points.len());
     }
 
     #[test]
@@ -602,4 +784,16 @@ mod tests {
         assert!(s > 1.5);
         assert_eq!(level_of_detail(10, 1.0, 1.5, 2.0).0, 10);
     }
+}
+
+/// Times a load of the file in `VIBECAD_SCAN_BENCH`, without the cache:
+/// `cargo test --release bench_scan_load -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn bench_scan_load() {
+    let path = std::env::var("VIBECAD_SCAN_BENCH").expect("VIBECAD_SCAN_BENCH");
+    let started = Instant::now();
+    let c = load(Path::new(&path), None, &Progress::default()).unwrap();
+    eprintln!("{} points, {} chunks in {:.0} ms: {:?}", c.points.len(), c.header.chunks.len(), started.elapsed().as_secs_f64() * 1e3, c.timings);
 }

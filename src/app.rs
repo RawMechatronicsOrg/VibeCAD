@@ -1459,6 +1459,9 @@ impl App {
                 if picked > 0 {
                     ui.colored_label(Color32::from_rgb(230, 130, 20), format!("{picked} points selected ·"));
                 }
+                if r.drawn_scan_triangles > 0 {
+                    ui.weak(format!("scans: {:.1} M triangles drawn ·", r.drawn_scan_triangles as f64 / 1e6));
+                }
                 if r.drawn_points > 0 {
                     ui.weak(format!("scans: {:.1} M points drawn, {} MB ·", r.drawn_points as f64 / 1e6, self.renderer.cloud_bytes() >> 20))
                         .on_hover_text("Points of the scans drawn in the last frame: fewer of those far away, within a budget per frame. MB: the scans' points on the GPU.");
