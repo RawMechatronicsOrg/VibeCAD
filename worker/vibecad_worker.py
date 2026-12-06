@@ -306,7 +306,7 @@ class Modelling:
         if not sub:
             if not o.isDerivedFrom("PartDesign::Plane"):
                 raise ValueError("%s is not a plane" % o.Label)
-            pl = o.getGlobalPlacement()
+            pl = global_placement(o)
             return pl.Base, pl.Rotation.multVec(FreeCAD.Vector(0, 0, 1))
         placed = placed_shape(o)
         if placed is None:
@@ -506,7 +506,7 @@ class Modelling:
                                   "Extrude" if distance > 0 else "Cut")
             f.Profile = profile
             f.Length = abs(distance)
-            f.Midplane = bool(req.get("symmetric"))
+            f.SideType = "Symmetric" if req.get("symmetric") else "One side"
             return f
 
         return self._model_edit("Extrude", build)
@@ -791,7 +791,7 @@ class Modelling:
                 # the attached frame as it is with no offset.
                 doc.recompute()
                 shape, matrix, _ = placed_shape(support[0][0])
-                at = p.getGlobalPlacement().inverse().multVec(matrix.multVec(shape.getElement(sub).CenterOfMass))
+                at = global_placement(p).inverse().multVec(matrix.multVec(shape.getElement(sub).CenterOfMass))
                 at.z = 0
             foot = FreeCAD.Vector(p.Length.Value / 2, p.Width.Value / 2, 0) if kind == "box" and sub else FreeCAD.Vector()
             p.AttachmentOffset = FreeCAD.Placement(at - turn.multVec(foot), turn)
@@ -898,7 +898,7 @@ class Modelling:
                 i = sketch_index(move, new, sk.GeometryCount)
                 to = point2(move, "to")
                 # "relative": `to` is how far to move from where it is (dragging a whole line).
-                sk.movePoint(i, POINT_POS.get(move.get("at"), 0), to, 1 if move.get("relative") else 0)
+                sk.moveGeometry(i, POINT_POS.get(move.get("at"), 0), to, bool(move.get("relative")))
             result = sk.solve()
             if result != 0:
                 raise ValueError(solver_trouble(sk, result))
@@ -1072,7 +1072,7 @@ class Modelling:
             if join:
                 body, _ = self._feature_place(doc, target)
                 f = self._new_in_body(body, "PartDesign::Mirrored", "Mirror")
-                f.TransformMode = "Transform body"
+                f.TransformMode = "Whole shape"
                 f.MirrorPlane = self._plane_link(body, ref)
                 body.AllowCompound = True
                 return f
@@ -1100,16 +1100,16 @@ class Modelling:
             body, _ = self._feature_place(doc, target)
             if kind == "circular":
                 f = self._new_in_body(body, "PartDesign::PolarPattern", "CircularPattern")
-                f.TransformMode = "Transform body"
+                f.TransformMode = "Whole shape"
                 f.Axis = self._axis_link(body, ref, flat_ok=False)
                 f.Angle = float(req.get("angle", 360.0))
             elif kind == "linear":
                 f = self._new_in_body(body, "PartDesign::LinearPattern", "LinearPattern")
-                f.TransformMode = "Transform body"
+                f.TransformMode = "Whole shape"
                 f.Direction = self._axis_link(body, ref, flat_ok=True)
                 spacing = float(req["spacing"])
                 f.Reversed = spacing < 0
-                f.Mode = "offset"
+                f.Mode = "Spacing"
                 f.Offset = abs(spacing)
             else:
                 raise ValueError("unknown pattern: %s" % kind)
@@ -1201,7 +1201,7 @@ class Modelling:
             center, half = FreeCAD.Vector(), 50.0
         out = {}
         for p in planes:
-            pl = p.getGlobalPlacement()
+            pl = global_placement(p)
             u = pl.Rotation.multVec(FreeCAD.Vector(1, 0, 0))
             v = pl.Rotation.multVec(FreeCAD.Vector(0, 1, 0))
             n = pl.Rotation.multVec(FreeCAD.Vector(0, 0, 1))
@@ -1417,14 +1417,14 @@ def describe_geometry(g):
     if kind == "LineSegment":
         d.update(start=p2(g.StartPoint), end=p2(g.EndPoint), length=round(g.length(), 6))
     elif kind == "Circle":
-        d.update(center=p2(g.Center), radius=round(g.Radius, 6))
+        d.update(center=p2(g.Location), radius=round(g.Radius, 6))
     elif kind == "ArcOfCircle":
-        d.update(center=p2(g.Center), radius=round(g.Radius, 6), start=p2(g.StartPoint), end=p2(g.EndPoint),
+        d.update(center=p2(g.Location), radius=round(g.Radius, 6), start=p2(g.StartPoint), end=p2(g.EndPoint),
                  start_angle=round(math.degrees(g.FirstParameter), 6), end_angle=round(math.degrees(g.LastParameter), 6))
     elif kind == "Point":
         d.update(at=[round(g.X, 6), round(g.Y, 6)])
     elif kind in ("Ellipse", "ArcOfEllipse"):
-        d.update(center=p2(g.Center), major_radius=round(g.MajorRadius, 6), minor_radius=round(g.MinorRadius, 6))
+        d.update(center=p2(g.Location), major_radius=round(g.MajorRadius, 6), minor_radius=round(g.MinorRadius, 6))
     elif kind == "BSplineCurve":
         d.update(degree=g.Degree, poles=[p2(p) for p in g.getPoles()])
     if kind in ("ArcOfEllipse", "BSplineCurve"):
@@ -1953,7 +1953,7 @@ class Worker(Modelling):
         sk = self._obj(req["obj"])
         if not is_sketch(sk):
             raise ValueError("%s is a %s, not a sketch" % (sk.Label, sk.TypeId))
-        pl = sk.getGlobalPlacement()
+        pl = global_placement(sk)
         r = pl.Rotation
         geometry = []
         for i, g in enumerate(sk.Geometry):
@@ -3075,7 +3075,7 @@ def section_regions(shape, u, v, tol, budget):
                 if len(w.Edges) == 1 and isinstance(w.Edges[0].Curve, Part.Circle):
                     c = w.Edges[0].Curve
                     hole = {"circle_diameter": round(2 * c.Radius, 6),
-                            "center": [round(u.dot(c.Center), 6), round(v.dot(c.Center), 6)]}
+                            "center": [round(u.dot(c.Location), 6), round(v.dot(c.Location), 6)]}
                 holes.append(hole)
         com = f.CenterOfMass
         bb_u = [loops[0][k] for k in range(0, len(loops[0]), 2)] if loops else [0.0]
@@ -3568,9 +3568,9 @@ def placed_shape(o):
         if shape.isNull():
             return None
         m = FreeCAD.Matrix()
-        if hasattr(o, "getGlobalPlacement") and hasattr(o, "Placement"):
+        if o.isDerivedFrom("App::GeoFeature"):
             # The shape already carries the object's own Placement; add the containers above it.
-            extra = o.getGlobalPlacement().multiply(o.Placement.inverse())
+            extra = global_placement(o).multiply(o.Placement.inverse())
             if not extra.isIdentity():
                 m = extra.toMatrix()
         return shape, m, o
@@ -4031,9 +4031,19 @@ def _finite(x):
 
 def _parent_placement(o):
     for p in o.InList:
-        if _is_container(p) and hasattr(p, "getGlobalPlacement"):
-            return p.getGlobalPlacement()
+        if _is_container(p) and p.isDerivedFrom("App::GeoFeature"):
+            return global_placement(p)
     return None
+
+
+def global_placement(o):
+    """Where a placed object is in the document: its own Placement and those of the groups that
+    hold it (an App::Part, a Body), as FreeCAD's getGlobalPlacementOf finds them along the path
+    from the outermost group down to it."""
+    path = [o]
+    while (parent := path[0].getParentGeoFeatureGroup()) is not None and parent.Name not in {p.Name for p in path}:
+        path.insert(0, parent)  # (a broken file may hold groups in a loop)
+    return FreeCAD.GeoFeature.getGlobalPlacementOf(o, path[0], "".join(p.Name + "." for p in path[1:]))
 
 
 def _is_container(o):
@@ -4137,16 +4147,32 @@ class ScriptStopped(BaseException):
 
 def run_limited(compiled, scope, printed, seconds):
     """Execute a compiled script with what it prints going to `printed`. Past `seconds` it gets
-    a ScriptStopped at its next Python instruction, and again every half second while it goes
-    on (it may catch one): a loop in Python ends there, one call into OCCT first runs to its
-    end. A script that got one and still came to its end is stopped all the same."""
+    a ScriptStopped at its next Python instruction, and from then on at every line and jump of
+    its own code, so that one it catches (a bare `except:` in a loop) is raised again in the
+    handler: a loop in Python ends there, one call into OCCT first runs to its end. A script
+    that got one and still came to its end is stopped all the same."""
     tid = threading.get_ident()
     done, late = threading.Event(), threading.Event()
+    monitoring, tool = sys.monitoring, stop_tool()
+
+    def stop_own_code(code, *_):
+        if code.co_filename != SCRIPT_NAME:
+            return monitoring.DISABLE  # the worker's own code, and FreeCAD's, run on
+        if late.is_set() and threading.get_ident() == tid:
+            raise ScriptStopped()
+
+    if tool is not None:
+        for event in (monitoring.events.LINE, monitoring.events.JUMP):
+            monitoring.register_callback(tool, event, stop_own_code)
 
     def watch():
+        # Again every half second: code the script calls (not its own) may catch one too.
         wait = seconds
         while not done.wait(wait):
-            late.set()
+            if not late.is_set():
+                late.set()
+                if tool is not None:
+                    monitoring.set_events(tool, monitoring.events.LINE | monitoring.events.JUMP)
             _raise_in_thread(tid, ScriptStopped)
             wait = 0.5
 
@@ -4162,12 +4188,32 @@ def run_limited(compiled, scope, printed, seconds):
                 try:
                     done.set()
                     watcher.join()
+                    if tool is not None:
+                        monitoring.set_events(tool, 0)
                     _raise_in_thread(tid, None)
                     break
                 except ScriptStopped:
                     pass
     if late.is_set():
+        if tool is not None:
+            monitoring.restart_events()  # turns back on what stop_own_code turned off
         raise ScriptStopped()
+
+
+_STOP_TOOL = None  # see stop_tool
+
+
+def stop_tool():
+    """The sys.monitoring tool id `run_limited` stops scripts with, taken at the first script:
+    the first free of 4, 3, 2, 1, 0, leaving those a debugger (0), coverage (1) and a profiler
+    (2) ask for. None if all are taken: then a script that catches its stop in a loop runs on."""
+    global _STOP_TOOL
+    if _STOP_TOOL is None:
+        m = sys.monitoring
+        _STOP_TOOL = next((i for i in (4, 3, 2, 1, 0) if m.get_tool(i) is None), -1)
+        if _STOP_TOOL >= 0:
+            m.use_tool_id(_STOP_TOOL, "VibeCAD script time limit")
+    return _STOP_TOOL if _STOP_TOOL >= 0 else None
 
 
 def _raise_in_thread(tid, exc):

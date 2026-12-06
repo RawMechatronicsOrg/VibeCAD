@@ -21,7 +21,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREECAD = os.environ.get("VIBECAD_FREECAD_CMD") or (
-    r"C:\Program Files\FreeCAD 1.0\bin\freecadcmd.exe" if os.name == "nt" else "freecadcmd")
+    r"C:\Program Files\FreeCAD 26.3\bin\freecadcmd.exe" if os.name == "nt" else "freecadcmd")
 
 
 def recv_exact(s, n):

@@ -62,7 +62,7 @@ It is a prototype: see [Limits](#limits) for what is missing.
 
 ## Install
 
-1. Install [FreeCAD](https://www.freecad.org/downloads.php) 1.0 or newer. VibeCAD uses it and
+1. Install [FreeCAD](https://www.freecad.org/downloads.php) 26.3 or newer. VibeCAD uses it and
    does not come with it.
 2. Download the archive for your system (above), unpack it and start `vibecad`. To see a model
    at once, give it the sample: `vibecad examples/plate.FCStd`.

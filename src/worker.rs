@@ -121,6 +121,29 @@ impl Drop for Worker {
     }
 }
 
+/// The oldest FreeCAD the worker runs on: it uses the Python API of 26.3 (`moveGeometry`,
+/// `SideType`, `getGlobalPlacementOf`, ...) and the `sys.monitoring` of its Python 3.13.
+const OLDEST_FREECAD: (u32, u32) = (26, 3);
+
+/// Whether a FreeCAD version ("26.3.0", "27.1") is at least `OLDEST_FREECAD`.
+fn new_enough(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.trim().parse::<u32>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= OLDEST_FREECAD,
+        _ => false,
+    }
+}
+
+/// Whether a folder ("FreeCAD 26.3", "FreeCAD") may hold a FreeCAD the worker runs on: one
+/// whose name gives an older version does not, so that it hides no newer install further on.
+fn install_to_try(name: &str) -> bool {
+    match name.strip_prefix("FreeCAD").map(str::trim) {
+        None => false,
+        Some(v) if v.starts_with(|c: char| c.is_ascii_digit()) => new_enough(v),
+        Some(_) => true,
+    }
+}
+
 /// Where FreeCAD's console is: `VIBECAD_FREECAD_CMD`, then the usual install places.
 pub fn find_freecad() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("VIBECAD_FREECAD_CMD") {
@@ -137,7 +160,7 @@ pub fn find_freecad() -> Result<PathBuf> {
                 let mut dirs: Vec<PathBuf> = entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("FreeCAD")))
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(install_to_try))
                     .collect();
                 dirs.sort();
                 dirs.reverse(); // newest version first
@@ -264,6 +287,15 @@ fn run(
     // FreeCAD has read the script by now.
     let _ = std::fs::remove_dir_all(&dir);
     let freecad = hello["freecad"].as_str().unwrap_or("?").to_string();
+    if !new_enough(&freecad) {
+        bail!(
+            "{} is FreeCAD {freecad}; VibeCAD needs FreeCAD {}.{} or newer: install it, or set VIBECAD_FREECAD_CMD \
+             to its freecadcmd",
+            exe.display(),
+            OLDEST_FREECAD.0,
+            OLDEST_FREECAD.1
+        );
+    }
     push_log(log, format!("worker ready: FreeCAD {freecad}, Python {}", hello["python"].as_str().unwrap_or("?")));
     let _ = events.send(Event::Ready { freecad });
     repaint();
@@ -372,4 +404,29 @@ fn recv_frame(sock: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut payload = vec![0u8; pl];
     sock.read_exact(&mut payload)?;
     Ok((h, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{install_to_try, new_enough};
+
+    #[test]
+    fn install_folders() {
+        for n in ["FreeCAD 26.3", "FreeCAD 27.1", "FreeCAD", "FreeCAD weekly"] {
+            assert!(install_to_try(n), "{n}");
+        }
+        for n in ["FreeCAD 1.0", "FreeCAD 1.1", "Blender"] {
+            assert!(!install_to_try(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn freecad_versions() {
+        for v in ["26.3.0", "26.3", "26.10.1", "27.1.0"] {
+            assert!(new_enough(v), "{v}");
+        }
+        for v in ["1.0.2", "1.1.4", "26.2.9", "?", ""] {
+            assert!(!new_enough(v), "{v}");
+        }
+    }
 }
