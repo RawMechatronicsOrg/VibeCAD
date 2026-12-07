@@ -89,6 +89,17 @@ On this machine 3 million points take about 1 s the first time and 0.5 s from th
   FreeCAD without the addon opens such a document, logs that the module is missing, and draws
   nothing for the scan.
 
+## Ground grid
+
+Every 3D view gets the VibeCAD window's ground grid: a square on z = 0 around the origin, sized
+to what the document shows, with steps of 1, 2, 2.5 or 5 times a power of ten (25 mm for a part
+a few hundred millimetres across, as Fusion shows), ten to twenty major cells of five minor
+ones, finer as you zoom in. The X axis is red across it, the Y axis green, and the distance
+from the origin is written at the major lines along the two edges farthest from the camera.
+The grid is not picked and does not count when the view fits the model; a face lying on z = 0
+covers it. It hides while a sketch is in edit, which draws its own grid. View → VibeCAD ground
+grid turns it off and on, and FreeCAD keeps the choice.
+
 ## How it works
 
 - `vibecad_addon/core.py` imports `worker/vibecad_worker.py`, the module the VibeCAD window
@@ -117,6 +128,7 @@ On this machine 3 million points take about 1 s the first time and 0.5 s from th
 ```
 python worker/test_mcp.py --freecad
 python addon/tests/test_scans.py
+python addon/tests/test_grid.py
 ```
 
 and, inside a FreeCAD with the addon and a copy of `examples/plate.FCStd` open (through the
@@ -132,6 +144,8 @@ folder.
 The second reads scans through `vibecad --scan-cache` (fresh, then from the cache) and checks
 the Coin nodes the addon builds from them: positions, the colours' byte order, and the points
 and triangles a mask hides.
+The third checks the grid's layout against the window's (`ground_grid_steps_like_fusion` in
+`src/render.rs`): its steps, its lines, and which edges get the distances.
 
 ## Limits
 
