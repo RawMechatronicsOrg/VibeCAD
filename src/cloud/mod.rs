@@ -155,7 +155,7 @@ pub fn load(path: &Path, cache: Option<&Path>, progress: &Progress) -> Result<Cl
     let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     progress.total.store(meta.len(), std::sync::atomic::Ordering::Relaxed);
-    let cache_file = cache.map(|d| d.join(format!("{:016x}.scan", cache_key(path, meta.len(), mtime))));
+    let cache_file = cache.map(|d| d.join(cache_name(path, meta.len(), mtime)));
     if let Some(f) = &cache_file
         // Used: the last to go when the cache is trimmed, also while it is read.
         && std::fs::File::options().write(true).open(f).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
@@ -188,6 +188,17 @@ pub fn load(path: &Path, cache: Option<&Path>, progress: &Progress) -> Result<Cl
     }
     cloud.load_ms = started.elapsed().as_secs_f64() * 1e3;
     Ok(cloud)
+}
+
+/// The cache file in `dir` that `load` reads and writes for the file in `path` as it is now.
+pub fn cache_file(path: &Path, dir: &Path) -> Result<PathBuf> {
+    let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Ok(dir.join(cache_name(path, meta.len(), mtime)))
+}
+
+fn cache_name(path: &Path, len: u64, mtime: u128) -> String {
+    format!("{:016x}.scan", cache_key(path, len, mtime))
 }
 
 fn canonical(path: &Path) -> String {
@@ -729,6 +740,8 @@ mod tests {
         assert!(!first.from_cache);
         let second = load(&src, Some(&cache), &Progress::default()).unwrap();
         assert!(second.from_cache);
+        // the file `--scan-cache` reports is the one written
+        assert!(cache_file(&src, &cache).unwrap().is_file());
         assert_eq!(first.header, second.header);
         assert_eq!(first.points, second.points);
         // the file changes: read again

@@ -5,6 +5,10 @@
 //!
 //!     vibecad [document.FCStd]
 //!     vibecad --mcp        an MCP server on stdio that drives the running window (see agent.rs)
+//!     vibecad --scan-cache <file>
+//!                          read a scan into its cache (or find it there) and print where the
+//!                          cache is, as one line of JSON: FreeCAD's VibeCAD addon draws scans
+//!                          from it
 
 // The MCP tools' input schemas are one large `json!` literal (see mcp.rs).
 #![recursion_limit = "512"]
@@ -27,6 +31,9 @@ mod update;
 mod worker;
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--scan-cache") {
+        std::process::exit(scan_cache(std::env::args_os().nth(2)));
+    }
     if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
         if let Err(e) = mcp::serve() {
             eprintln!("vibecad --mcp: {e:#}");
@@ -62,4 +69,39 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("VibeCAD", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, open, profile, settings, problem)))))
+}
+
+/// `vibecad --scan-cache <file>`: the scan's cache, built when there is none for the file as it
+/// is now. One line of JSON on stdout, `{"cache", "points", "triangles", "fingerprint",
+/// "from_cache", "ms"}` (the fingerprint is the one a mask of deleted points carries, in hex),
+/// or `{"error"}` and exit code 1.
+fn scan_cache(file: Option<std::ffi::OsString>) -> i32 {
+    let started = std::time::Instant::now();
+    let made = (|| -> anyhow::Result<serde_json::Value> {
+        let path = std::path::PathBuf::from(file.ok_or_else(|| anyhow::anyhow!("usage: vibecad --scan-cache <file>"))?);
+        let dir = cloud::cache_dir().ok_or_else(|| anyhow::anyhow!("no folder for the scan cache (LOCALAPPDATA is not set)"))?;
+        let c = cloud::load(&path, Some(&dir), &cloud::Progress::default())?;
+        let cache = cloud::cache_file(&path, &dir)?;
+        if !cache.is_file() {
+            anyhow::bail!("the scan was read but its cache could not be written in {}", dir.display());
+        }
+        Ok(serde_json::json!({
+            "cache": cache.to_string_lossy(),
+            "points": c.points.len(),
+            "triangles": c.triangles.len(),
+            "fingerprint": format!("{:016x}", c.fingerprint()),
+            "from_cache": c.from_cache,
+            "ms": (started.elapsed().as_secs_f64() * 1e3).round(),
+        }))
+    })();
+    match made {
+        Ok(v) => {
+            println!("{v}");
+            0
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({ "error": format!("{e:#}") }));
+            1
+        }
+    }
 }

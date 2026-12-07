@@ -13,8 +13,9 @@ use crate::agent::discovery_file;
 
 const PROTOCOL: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "Tools for the FreeCAD document open in the VibeCAD window, the one the person sees; \
-every call shows in the window's AGENTIC tab. Every solid body has a timeline: a state (\"s0\" at open, then \
+const INSTRUCTIONS: &str = "Tools for the FreeCAD document the person sees, open in the VibeCAD window or in FreeCAD \
+itself with the VibeCAD addon; every call shows in the window's AGENTIC tab, or in FreeCAD's VibeCAD agent panel. \
+Every solid body has a timeline: a state (\"s0\" at open, then \
 one per edit that changed a shape, and one per snapshot) keeps each body's exact shape. To check an edit: \
 note the state before (set_property returns state_before and state_after), then call diff for the exact \
 added and removed solids, and slice for cross-sections (like an MRI) along any axis, optionally compared \
@@ -273,7 +274,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "open_document",
-            "description": "Open a .FCStd file in the window. Refused while the window has unsaved edits.",
+            "description": "Open a .FCStd file. The VibeCAD window refuses while it has unsaved edits; FreeCAD opens it beside the documents open there, and the tools then work on it.",
             "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
         }
     ])
@@ -343,10 +344,10 @@ fn ask_window(tool: &str, args: &Value) -> Result<Value> {
     let info: Value = std::fs::read(&file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .with_context(|| format!("VibeCAD is not running (no {}); ask the person to start it", file.display()))?;
+        .with_context(|| format!("neither VibeCAD nor FreeCAD with the VibeCAD addon is running (no {}); ask the person to start one", file.display()))?;
     let port = info["port"].as_u64().context("agent.json has no port")? as u16;
     let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))
-        .context("VibeCAD's window does not answer; it may have closed")?;
+        .context("VibeCAD (or FreeCAD with its addon) does not answer; it may have closed")?;
     let mut req = serde_json::to_vec(&json!({ "token": info["token"], "tool": tool, "args": args }))?;
     req.push(b'\n');
     sock.write_all(&req)?;

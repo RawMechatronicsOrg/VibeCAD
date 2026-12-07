@@ -1,0 +1,229 @@
+"""The worker's commands, run on the documents open in FreeCAD's own window.
+
+`worker/vibecad_worker.py` is what the VibeCAD window runs in a headless FreeCAD. Here the same
+module is imported into FreeCAD's GUI, and a `GuiWorker` per document runs its commands on
+that document: the agent's edits are steps of FreeCAD's own undo, its states and trials keep
+the same timeline, and what it changes shows in FreeCAD's 3D view as it happens.
+
+Every command runs on Qt's main thread, the only one allowed to touch a document in the GUI.
+"""
+import importlib.util
+import os
+import sys
+
+import FreeCAD
+import FreeCADGui as Gui
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _worker_path():
+    """The worker beside this package (a copied install), else the repository's (a linked one)."""
+    for p in (os.path.join(HERE, "vibecad_worker.py"),
+              os.path.join(os.path.dirname(os.path.dirname(HERE)), "worker", "vibecad_worker.py")):
+        if os.path.isfile(p):
+            return p
+    raise ImportError("vibecad_worker.py is neither beside %s nor in the repository's worker folder" % HERE)
+
+
+def _load_worker():
+    if "vibecad_worker" in sys.modules:
+        return sys.modules["vibecad_worker"]
+    spec = importlib.util.spec_from_file_location("vibecad_worker", _worker_path())
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["vibecad_worker"] = module
+    # The worker serves the window's socket when these are set (a FreeCAD started from the
+    # window's worker inherits them); imported here it must only be a library.
+    saved = {k: os.environ.pop(k) for k in ("VIBECAD_ADDR", "VIBECAD_ROLE") if k in os.environ}
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        os.environ.update(saved)
+    return module
+
+
+W = _load_worker()
+# A script past its time limit is stopped by sys.monitoring at its own lines only. The worker
+# also raises into its thread from outside, which in the GUI is FreeCAD's main thread, running
+# observers, view providers and Qt slots of other code while the script recomputes.
+W.ASYNC_STOP = False
+
+# The worker that is running a command, by document: its visibility goes into the command's
+# own transaction (see `_commit`).
+_running = {}
+_commit_transaction = W.commit_transaction
+
+
+def _commit(doc):
+    """The worker's commit_transaction, which in the GUI first shows and hides what the step
+    decides (a new tip, the sketch under it), so FreeCAD's own undo puts that back too."""
+    w = _running.get(doc.Name)
+    if w is not None:
+        w._sync_visibility(w._before)
+        w._before = w._decided()
+    _commit_transaction(doc)
+
+
+W.commit_transaction = _commit
+
+
+class GuiWorker(W.Worker):
+    """The worker's commands on one document of the GUI.
+
+    Visibility is FreeCAD's own (the objects'), not the window's copy of it: what the commands
+    decide to show or hide (a new tip shown, the sketch under a feature hidden) is set inside
+    the command's transaction, as FreeCAD's own commands do, so undo shows them again."""
+
+    def __init__(self, doc):
+        super().__init__()
+        self.doc = doc
+        self.path = doc.FileName or None
+        self._before = {}
+        self._record("open")
+
+    def _visible(self, o):
+        if o.Name in self.vis_changes:
+            return self.vis_changes[o.Name]
+        return bool(getattr(o, "Visibility", True))
+
+    def _decided(self):
+        """{name: visibility the document's structure decides} for the objects it decides."""
+        out = {}
+        for o in self.doc.Objects:
+            try:
+                d = W._model_visible(self, o)
+            except Exception:
+                d = None
+            out[o.Name] = d
+        return out
+
+    def run(self, cmd, req):
+        """Run one command (`cmd_<cmd>`) and return its reply, a dict. Visibility follows the
+        document's structure where the command changed it, then what the command set."""
+        handler = getattr(self, "cmd_" + cmd, None)
+        if handler is None:
+            raise ValueError("unknown command: %s" % cmd)
+        if self.doc.Name in _running:
+            # A script or a dialog of the running command let Qt's events in, and with them
+            # another command (the marking menu's, or the agent's).
+            raise RuntimeError("busy with another command on %s; try again when it is done" % self.doc.Label)
+        if self.doc.FileName:
+            self.path = self.doc.FileName
+        # Edits made in FreeCAD since the last command are a state of their own.
+        self._record("edit in FreeCAD")
+        self._before = self._decided()
+        _running[self.doc.Name] = self
+        try:
+            result = handler(req)
+        finally:
+            _running.pop(self.doc.Name, None)
+        if isinstance(result, tuple):
+            result = result[0]
+        # What a command shows or hides after its step (a few do), and undo or redo.
+        self._sync_visibility(self._before)
+        return result
+
+    def _sync_visibility(self, before):
+        """Show or hide what the document's structure decides differently from `before`, then
+        what the command set itself."""
+        doc = self.doc
+        for name, d in self._decided().items():
+            if d is not None and (name not in before or before[name] != d):
+                o = doc.getObject(name)
+                if o is not None and bool(o.Visibility) != d:
+                    o.Visibility = d
+        for name, shown in self.vis_changes.items():
+            o = doc.getObject(name)
+            if o is not None and bool(o.Visibility) != shown:
+                o.Visibility = shown
+        self.vis_changes.clear()
+        self.gui.clear()
+
+    def cmd_save_as(self, req):
+        # In the GUI the document saves its own GuiDocument.xml. Saved from Python it stays
+        # marked modified in the GUI, which then asks to save it again on close.
+        self.doc.saveAs(req["path"])
+        gui_doc = Gui.getDocument(self.doc.Name)
+        if gui_doc is not None:
+            gui_doc.Modified = False
+        self.path = req["path"]
+        self.edited = False
+        return {"path": req["path"]}
+
+    def cmd_open(self, req):
+        raise ValueError("open documents through FreeCAD (see `open_document`)")
+
+    def cmd_new(self, req):
+        raise ValueError("make documents through FreeCAD")
+
+
+_workers = {}
+
+
+def worker(doc=None):
+    """The GuiWorker of `doc`, the active document by default; one per document, kept while it
+    is open (its states are the document's timeline)."""
+    doc = doc or FreeCAD.ActiveDocument
+    if doc is None:
+        raise RuntimeError("no document is open")
+    w = _workers.get(doc.Name)
+    if w is None or w.doc is not doc:
+        w = _workers[doc.Name] = GuiWorker(doc)
+    return w
+
+
+def run(cmd, req=None, doc=None):
+    """One worker command on `doc` (the active document by default): its reply, a dict."""
+    return worker(doc).run(cmd, dict(req or {}))
+
+
+def error_text(e):
+    return W.error_text(e)
+
+
+class _Documents:
+    """Gives a document its worker once it is open, so its first state ("s0") is the document
+    as opened, and drops a closed document's worker, and with it its states."""
+
+    def slotCreatedDocument(self, doc):
+        self._later(doc.Name)
+
+    def slotFinishRestoreDocument(self, doc):
+        self._later(doc.Name)
+
+    def slotDeletedDocument(self, doc):
+        _workers.pop(doc.Name, None)
+
+    @staticmethod
+    def _later(name):
+        from PySide6 import QtCore
+
+        def make():
+            doc = FreeCAD.listDocuments().get(name)
+            if doc is not None and not doc.Restoring:
+                try:
+                    worker(doc)
+                except Exception as e:
+                    FreeCAD.Console.PrintWarning("VibeCAD: no timeline for %s: %s\n" % (name, error_text(e)))
+
+        QtCore.QTimer.singleShot(0, make)
+
+
+_observer = None
+
+
+def start():
+    global _observer
+    if _observer is None:
+        _observer = _Documents()
+        FreeCAD.addDocumentObserver(_observer)
+        for name in FreeCAD.listDocuments():
+            _Documents._later(name)
+
+
+def selection():
+    """The first thing picked in the 3D view or the tree: (object, sub-element name or "")."""
+    for s in Gui.Selection.getSelectionEx():
+        subs = s.SubElementNames
+        return s.Object, (subs[0] if subs else "")
+    return None, ""

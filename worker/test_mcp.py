@@ -2,10 +2,16 @@
 `vibecad --mcp` and talk JSON-RPC to it on stdio.
 
     python worker/test_mcp.py [path/to/vibecad.exe] [out_dir]
+    python worker/test_mcp.py --freecad [path/to/freecad.exe] [path/to/vibecad.exe] [out_dir]
 
 Needs a built window (default target/release/vibecad[.exe]) and FreeCAD. Writes the pictures
 the agent got, and the document the agent saved, to out_dir (default: a temporary directory)
 and closes the window at the end; the sample on disk is not changed.
+
+With --freecad the same calls go to FreeCAD's own window running the VibeCAD addon (`addon/`),
+linked into a FreeCAD user folder of its own, so the person's FreeCAD settings and addons are
+left alone (FREECAD_USER_HOME). Both runs keep VibeCAD's agent.json in a temporary folder too, so a VibeCAD window
+or FreeCAD the person has open keeps its MCP connection.
 """
 import base64
 import json
@@ -19,6 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "target", "release", "vibecad.exe" if os.name == "nt" else "vibecad")
 SAMPLE = os.path.join(ROOT, "examples", "plate.FCStd")
+FREECAD = r"C:\Program Files\FreeCAD 26.3\bin\freecad.exe" if os.name == "nt" else "freecad"
 
 
 def discovery_file():
@@ -61,9 +68,31 @@ def json_part(text):
     return json.loads(text[text.index("{"):].split("\n\n[Note")[0])
 
 
-def main(exe, out):
+def private_dirs(out):
+    """LOCALAPPDATA (agent.json) and FREECAD_USER_HOME (FreeCAD's user folder) of the run's own."""
+    env = dict(os.environ)
+    for key, name in (("LOCALAPPDATA", "localappdata"), ("FREECAD_USER_HOME", "freecad")):
+        env[key] = os.path.normpath(os.path.abspath(os.path.join(out, "home", name)))
+        os.makedirs(env[key], exist_ok=True)  # FreeCAD ignores a FREECAD_USER_HOME that does not exist
+    os.environ["LOCALAPPDATA"] = env["LOCALAPPDATA"]  # where discovery_file() and `vibecad --mcp` look
+    return env
+
+
+def start_freecad(freecad, env):
+    """FreeCAD's window with the addon linked into its user folder, on the sample."""
+    mods = os.path.join(env["FREECAD_USER_HOME"], "Mod")
+    os.makedirs(mods, exist_ok=True)
+    link = os.path.normpath(os.path.join(mods, "VibeCAD"))
+    if not os.path.exists(link):
+        subprocess.check_call(["cmd", "/c", "mklink", "/J", link, os.path.join(ROOT, "addon")], stdout=subprocess.DEVNULL)
+    log = os.path.join(os.path.dirname(env["FREECAD_USER_HOME"]), "freecad.log")  # with what the addon reports
+    return subprocess.Popen([freecad, "--log-file", log, SAMPLE], env=env)
+
+
+def main(exe, out, freecad=None):
     os.makedirs(out, exist_ok=True)
-    window = subprocess.Popen([exe, SAMPLE])
+    env = private_dirs(out)
+    window = start_freecad(freecad, env) if freecad else subprocess.Popen([exe, SAMPLE], env=env)
     try:
         deadline = time.time() + 90
         while True:
@@ -83,7 +112,7 @@ def main(exe, out):
         while True:  # FreeCAD starts and the window opens the sample
             err, text, _ = m.tool("get_status")
             st = json.loads(text)
-            if st["document"] and not st["loading_scene"]:
+            if st["document"] and not st.get("loading_scene"):
                 break
             assert time.time() < deadline, st
             time.sleep(0.5)
@@ -224,6 +253,19 @@ def main(exe, out):
         err, text, _ = m.tool("revolve", object=turned, axis={"object": "Body"})
         print("revolve about a whole body refused:", err, text[:90])
         assert err
+        if freecad:
+            # FreeCAD's own undo (Ctrl+Z) of the agent's revolve shows again what the step hid.
+            probe = ("b = doc.getObject('Body')\nresult = {'tip': b.Tip.Name, 'tip_shown': b.Tip.Visibility, "
+                     "'sketch_shown': doc.getObject(%r).Visibility}" % turned)
+            undo = ("from PySide6 import QtCore\nimport FreeCADGui\n"
+                    "QtCore.QTimer.singleShot(0, lambda: FreeCADGui.runCommand('Std_Undo'))\nresult = 0")
+            before = json_part(m.tool("run_script", code=probe)[1])["result"]
+            m.tool("run_script", code=undo)
+            time.sleep(1)
+            after = json_part(m.tool("run_script", code=probe)[1])["result"]
+            print("Ctrl+Z of the revolve:", before, "->", after)
+            assert before["tip"] == rev["created"] and before["tip_shown"] and not before["sketch_shown"], before
+            assert after["tip"] != rev["created"] and after["tip_shown"] and after["sketch_shown"], after
         err, text, _ = m.tool("diff", before="s99")
         print("bad state refused:", err, text[:60])
         assert err
@@ -233,7 +275,16 @@ def main(exe, out):
     finally:
         window.kill()
         window.wait(10)
+        if freecad:  # the link to the repository's addon/, so deleting `out` cannot reach the repository
+            link = os.path.join(env["FREECAD_USER_HOME"], "Mod", "VibeCAD")
+            if os.path.isdir(link):
+                os.rmdir(link)
 
 
 if __name__ == "__main__":
-    main(os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else EXE, sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="vibecad-mcp-"))
+    argv = sys.argv[1:]
+    freecad = None
+    if argv[:1] == ["--freecad"]:
+        argv = argv[1:]
+        freecad = os.path.abspath(argv.pop(0)) if argv and argv[0].lower().endswith(("freecad.exe", "freecad")) else FREECAD
+    main(os.path.abspath(argv[0]) if argv else EXE, argv[1] if len(argv) > 1 else tempfile.mkdtemp(prefix="vibecad-mcp-"), freecad)

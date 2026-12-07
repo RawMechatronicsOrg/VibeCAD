@@ -89,6 +89,12 @@ claude mcp add vibecad -- "C:\path\to\vibecad.exe" --mcp
 
 Then ask it for a change to the model. [Agents (MCP)](#agents-mcp) lists the tools.
 
+### In FreeCAD itself
+
+The same tools work in FreeCAD's own window through the addon in [`addon/`](addon/README.md):
+link it into FreeCAD with `addon\install.ps1`, start FreeCAD, and the same `claude mcp add` command
+connects your agent to the document open there. Tools → VibeCAD agent shows its calls.
+
 ## Updates
 
 On start VibeCAD asks GitHub once whether there is a newer release. If there is, the status
@@ -611,6 +617,7 @@ python worker/test_sketch.py                       # sketches: make, draw, const
 python worker/test_validate.py                     # validators: a plate with a step, a thin wall, a slit, sharp edges
 python worker/test_scan.py                         # scans: made, moved, masked, saved, found next to the moved document, undone
 python worker/test_mcp.py                          # MCP end to end: opens the window, drives it, closes it
+python worker/test_mcp.py --freecad                # the same, against FreeCAD with the addon (addon/README.md)
 ```
 
 `test_modelling.py` runs every modelling command on the example plate and checks what is drawn

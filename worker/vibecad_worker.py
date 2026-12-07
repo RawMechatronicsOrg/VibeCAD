@@ -4173,7 +4173,8 @@ def run_limited(compiled, scope, printed, seconds):
                 late.set()
                 if tool is not None:
                     monitoring.set_events(tool, monitoring.events.LINE | monitoring.events.JUMP)
-            _raise_in_thread(tid, ScriptStopped)
+            if ASYNC_STOP or tool is None:
+                _raise_in_thread(tid, ScriptStopped)
             wait = 0.5
 
     watcher = threading.Thread(target=watch, daemon=True)
@@ -4201,6 +4202,10 @@ def run_limited(compiled, scope, printed, seconds):
 
 
 _STOP_TOOL = None  # see stop_tool
+# Whether `run_limited` also raises the stop into the script's thread from outside, which
+# stops code the script calls too. FreeCAD's GUI turns it off (vibecad_addon/core.py): there the
+# thread is the GUI's, and runs other programs' code while the script recomputes.
+ASYNC_STOP = True
 
 
 def stop_tool():
