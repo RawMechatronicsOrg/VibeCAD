@@ -56,6 +56,10 @@ far = G.label_places((100.0, 50.0, 10.0), (-0.7, 0.1, -0.7))
 check("looking towards -X: the -X edge first", far[0][0] == (-1, 0), far)
 check("distances read without a sign", [G.label_text(v) for v in (-25, 0, 2.5, 1/3)] == ["25", "0", "2.5", "0.333"],
       [G.label_text(v) for v in (-25, 0, 2.5, 1/3)])
+check("seen from below: hidden, ortho looking up or a perspective eye under the ground",
+      G.from_below(0.5, 100, True) and G.from_below(-0.5, -10, False))
+check("seen from above or edge on: shown",
+      not G.from_below(-0.5, -100, True) and not G.from_below(0.0, 0, True) and not G.from_below(0.5, 10, False))
 check("lines over a light background stay light", G.over((0.32, 0.33, 0.35), 0.16, (0.97, 0.97, 0.97))[0] > 0.85)
 with open(RESULT, "w") as f:
     json.dump(checks, f)

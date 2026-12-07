@@ -9,7 +9,8 @@ major lines along the two edges farthest from the camera.
 The grid takes no part in picking or in fitting the view. It is drawn just below z = 0, so a
 face lying on z = 0 covers it from above. View -> VibeCAD ground grid turns it off and on;
 the choice is kept in the VibeCAD preferences (ShowGrid). It is hidden while a sketch is
-edited, which draws its own grid.
+edited, which draws its own grid, and while the view looks up at it from below, where it
+would lie over the model.
 """
 import math
 
@@ -86,6 +87,12 @@ def label_places(grid, forward):
     edges = [((0, 1), (1, 0)), ((0, -1), (1, 0)), ((1, 0), (0, 1)), ((-1, 0), (0, 1))]
     edges.sort(key=lambda e: -(e[0][0] * half * forward[0] + e[0][1] * half * forward[1]))
     return edges[:2]
+
+
+def from_below(direction_z, eye_z, ortho):
+    """True when the camera sees the ground from below: an orthographic view looking up,
+    a perspective eye under z = 0."""
+    return direction_z > 1e-6 if ortho else eye_z < 0.0
 
 
 def label_text(t):
@@ -250,7 +257,9 @@ class _ViewGrid:
             editing = vp is not None and vp.Object.TypeId.startswith("Sketcher::")
         except Exception:
             pass
-        if base is None or not _shown() or editing:
+        ortho = cam.getTypeId().getName().getString() == "OrthographicCamera"
+        below = from_below(self.view.getViewDirection().z, cam.position.getValue()[2], ortho)
+        if base is None or not _shown() or editing or below:
             self.switch.whichChild = self.coin.SO_SWITCH_NONE
             return
         self.switch.whichChild = self.coin.SO_SWITCH_ALL
@@ -359,11 +368,14 @@ class Grid:
         bg = background()
         alive = set()
         for doc in list(FreeCAD.listDocuments().values()):
-            gd = Gui.getDocument(doc.Name)
-            if gd is None:
+            try:
+                # A document being closed or rebuilt can refuse both for a moment.
+                gd = Gui.getDocument(doc.Name)
+                base = self._base(doc) if gd is not None else None
+                views = gd.mdiViewsOfType("Gui::View3DInventor") if gd is not None else []
+            except Exception:
                 continue
-            base = self._base(doc)
-            for view in gd.mdiViewsOfType("Gui::View3DInventor"):
+            for view in views:
                 k = id(view)
                 alive.add(k)
                 if k not in self.views:
