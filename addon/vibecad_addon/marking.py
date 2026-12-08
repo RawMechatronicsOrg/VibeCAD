@@ -627,8 +627,8 @@ def _viewer_of(widget):
 def _views():
     """[(document, its 3D view, the view's viewer widget)] of every open document."""
     out = []
-    for name in FreeCAD.listDocuments():
-        gui_doc = Gui.getDocument(name)
+    for name, doc in FreeCAD.listDocuments().items():
+        gui_doc = core.gui_document(name)
         if gui_doc is None:
             continue
         for v in gui_doc.mdiViewsOfType("Gui::View3DInventor"):
@@ -637,7 +637,7 @@ def _views():
             except Exception:
                 continue
             if gv is not None:
-                out.append((FreeCAD.getDocument(name), v, gv))
+                out.append((doc, v, gv))
     return out
 
 

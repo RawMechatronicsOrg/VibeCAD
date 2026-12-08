@@ -264,7 +264,7 @@ def in_command():
     """The command the person has open in FreeCAD (a task dialog, a sketch being edited), or None:
     the agent's edits would land in the middle of it."""
     for name in FreeCAD.listDocuments():
-        gui_doc = Gui.getDocument(name)
+        gui_doc = core.gui_document(name)
         if gui_doc is not None and gui_doc.getInEdit() is not None:
             return "%s is being edited" % gui_doc.getInEdit().Object.Label
     if Gui.Control.activeDialog():

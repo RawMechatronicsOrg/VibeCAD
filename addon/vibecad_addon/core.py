@@ -103,7 +103,10 @@ class GuiWorker(W.Worker):
         handler = getattr(self, "cmd_" + cmd, None)
         if handler is None:
             raise ValueError("unknown command: %s" % cmd)
-        if self.doc.Name in _running:
+        # The name is kept: a script may close the document, and a closed document's object
+        # answers nothing, its name included.
+        name = self.doc.Name
+        if name in _running:
             # A script or a dialog of the running command let Qt's events in, and with them
             # another command (the marking menu's, or the agent's).
             raise RuntimeError("busy with another command on %s; try again when it is done" % self.doc.Label)
@@ -112,16 +115,27 @@ class GuiWorker(W.Worker):
         # Edits made in FreeCAD since the last command are a state of their own.
         self._record("edit in FreeCAD")
         self._before = self._decided()
-        _running[self.doc.Name] = self
+        _running[name] = self
         try:
             result = handler(req)
+        except ReferenceError:
+            if self.closed():
+                raise RuntimeError("the command closed %s; open it again with open_document" % name) from None
+            raise
         finally:
-            _running.pop(self.doc.Name, None)
+            _running.pop(name, None)
+        if self.closed():
+            return result[0] if isinstance(result, tuple) else result
         if isinstance(result, tuple):
             result = result[0]
         # What a command shows or hides after its step (a few do), and undo or redo.
         self._sync_visibility(self._before)
         return result
+
+    def closed(self):
+        """Whether this worker's document is no longer open (closed, or closed and opened again
+        as another document of the same name)."""
+        return all(d is not self.doc for d in FreeCAD.listDocuments().values())
 
     def _sync_visibility(self, before):
         """Show or hide what the document's structure decides differently from `before`, then
@@ -158,6 +172,16 @@ class GuiWorker(W.Worker):
 
 
 _workers = {}
+
+
+def gui_document(name):
+    """The GUI side of the open document `name`, or None while it has none: a document opened
+    from Python gets it a moment after FreeCAD lists the document, and Gui.getDocument raises
+    until then."""
+    try:
+        return Gui.getDocument(name)
+    except Exception:
+        return None
 
 
 def worker(doc=None):
