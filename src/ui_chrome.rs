@@ -54,6 +54,7 @@ pub enum Action {
     TogglePalette,
     /// Shadows, ambient occlusion and materials in the 3D view, or the plain shading.
     ToggleStudio,
+    ToggleBlueprint,
     /// In pixels.
     EdgeWidth(f32),
     ToggleFeed,
@@ -115,6 +116,7 @@ pub struct RibbonState {
     pub grid: bool,
     pub palette: bool,
     pub studio: bool,
+    pub blueprint: bool,
     pub edge_width: f32,
     pub feed: bool,
     pub paused: bool,
@@ -274,6 +276,16 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
                         s.studio,
                         "On: shadows from a key light, shading in corners and grooves, and the materials' shine from FreeCAD. Off: the plain shading, lighter on the GPU",
                     );
+                    button(
+                        ui,
+                        &mut out,
+                        Action::ToggleBlueprint,
+                        Icon::Blueprint,
+                        "Blueprint",
+                        true,
+                        s.blueprint,
+                        "On: the view as a blueprint, white lines on blue paper, every edge drawn. Off: the parts in their colours on light paper",
+                    );
                     button(ui, &mut out, Action::ToggleGrid, Icon::Grid, "Grid", true, s.grid, "The ground grid with its scale");
                     button(ui, &mut out, Action::ToggleLog, Icon::Log, "FreeCAD log", true, s.log, "");
                 });
@@ -429,6 +441,7 @@ enum Icon {
     Edges,
     Palette,
     Studio,
+    Blueprint,
     Log,
     Grid,
     Feed,
@@ -593,6 +606,14 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             }
             p.circle_stroke(at(0.6, 0.55), r.width() * 0.22, s);
             p.add(egui::Shape::ellipse_filled(at(0.72, 0.9), vec2(r.width() * 0.26, r.height() * 0.06), c.gamma_multiply(0.6)));
+        }
+        Icon::Blueprint => {
+            // A sheet of blue paper with a part drawn on it in white.
+            p.rect_filled(r.shrink(r.width() * 0.04), 2.0, Color32::from_rgb(38, 82, 140));
+            let w = Stroke::new(1.2, Color32::from_rgb(235, 242, 255));
+            p.rect_stroke(egui::Rect::from_min_max(at(0.22, 0.3), at(0.78, 0.72)), 0.0, w, egui::StrokeKind::Middle);
+            p.circle_stroke(at(0.5, 0.51), r.width() * 0.11, w);
+            p.line_segment([at(0.22, 0.86), at(0.78, 0.86)], Stroke::new(0.8, Color32::from_rgb(235, 242, 255)));
         }
         Icon::Grid => {
             // The ground grid seen from above at an angle: a parallelogram with its lattice.

@@ -51,7 +51,7 @@ struct U {
     light: vec4<f32>,       // xyz: direction the camera looks in
     sel: vec4<u32>,         // x: selected face id, y: selected instance id
     view: vec4<f32>,        // x, y: viewport in pixels, z: edge width in pixels
-    opts: vec4<u32>,        // y: palette colours on, z: studio light on
+    opts: vec4<u32>,        // y: palette colours on, z: studio light on, w: blueprint
     grid: vec4<f32>,        // ground grid: half size, major step, minor step (mm)
     bg: vec4<f32>,          // background colour at the bottom of the view
     eye: vec4<f32>,         // xyz: the camera's position, w: 1 in perspective, 0 orthographic
@@ -137,6 +137,17 @@ fn facing_normal(v: VOut, to_eye: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_face(v: VOut) -> @location(0) vec4<f32> {
+    if (u.opts.w != 0u) {
+        let to_eye = view_dir(v.world);
+        var c = blueprint_face(facing_normal(v, to_eye), to_eye, v.clip.xy);
+        if (v.inst == u.sel.y && v.inst != 0u) {
+            c = mix(c, vec3<f32>(0.45, 0.85, 1.00), 0.30);
+        }
+        if (v.face == u.sel.x && v.face != 0u) {
+            c = mix(c, vec3<f32>(1.00, 0.85, 0.40), 0.45);
+        }
+        return vec4<f32>(c, 1.0);
+    }
     var base = v.color.rgb;
     if (v.inst == u.sel.y && v.inst != 0u) {
         base = mix(base, vec3<f32>(0.35, 0.85, 0.45), 0.35);
@@ -324,6 +335,18 @@ fn shade(srgb: vec3<f32>, n: vec3<f32>, to_eye: vec3<f32>) -> vec3<f32> {
     return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
 }
 
+// A face on a blueprint: the paper's own blue, a little lighter where it faces the light, and
+// whitening toward its outline where it turns away, as a draughtsman's hatching would.
+fn blueprint_face(n: vec3<f32>, to_eye: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    let head = max(dot(n, to_eye), 0.0);
+    let key = normalize(vec3<f32>(0.35, -0.45, 0.82));
+    let lit = 0.5 * max(dot(n, key), 0.0) + 0.5 * head;
+    let body = u.bg.rgb * (1.05 + 0.45 * lit);
+    let rim = pow(1.0 - head, 3.0);
+    let c = mix(body, vec3<f32>(0.90, 0.95, 1.0), 0.45 * rim);
+    return clamp(c * paper(px), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // The face id pass: no lighting, one integer per pixel.
 @fragment
 fn fs_id(v: VOut) -> @location(0) u32 {
@@ -432,6 +455,15 @@ fn paper(px: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_bg(v: BgOut) -> @location(0) vec4<f32> {
+    if (u.opts.w != 0u) {
+        // Blueprint paper: one blue, a little lighter at the top and darker toward the corners,
+        // with a stronger mottle than white paper shows (the dye soaks in unevenly).
+        let uv = v.clip.xy / max(u.view.xy, vec2<f32>(1.0)) - 0.5;
+        let vignette = 1.0 - 0.35 * dot(uv, uv);
+        let blotch = fbm(v.clip.xy / 120.0 + vec2<f32>(5.0, 23.0)) - 0.5;
+        let c = u.bg.rgb * (1.0 + 0.12 * clamp(v.t, 0.0, 1.0)) * vignette * (1.0 + 0.10 * blotch);
+        return vec4<f32>(clamp(c * paper(v.clip.xy), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
     let c = mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0));
     return vec4<f32>(clamp(c * paper(v.clip.xy), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
@@ -481,9 +513,18 @@ fn fs_grid(v: GOut) -> @location(0) vec4<f32> {
     let y_axis = (1.0 - clamp(abs(v.p.x) / fw.x - 0.5, 0.0, 1.0)) * step(0.0, inside);
     var a = max(max(0.16 * minor, 0.34 * major), 0.62 * outline);
     var c = vec3<f32>(0.32, 0.33, 0.35);
-    c = mix(c, vec3<f32>(0.90, 0.25, 0.22), x_axis);
+    var x_colour = vec3<f32>(0.90, 0.25, 0.22);
+    var y_colour = vec3<f32>(0.25, 0.68, 0.30);
+    if (u.opts.w != 0u) {
+        // White chalk on the blue; the axes only tinted.
+        a = max(max(0.10 * minor, 0.22 * major), 0.5 * outline);
+        c = vec3<f32>(0.88, 0.93, 1.0);
+        x_colour = vec3<f32>(1.0, 0.62, 0.58);
+        y_colour = vec3<f32>(0.66, 1.0, 0.70);
+    }
+    c = mix(c, x_colour, x_axis);
     a = max(a, 0.85 * x_axis);
-    c = mix(c, vec3<f32>(0.25, 0.68, 0.30), y_axis * (1.0 - x_axis));
+    c = mix(c, y_colour, y_axis * (1.0 - x_axis));
     a = max(a, 0.85 * y_axis);
     return vec4<f32>(c, a);
 }
@@ -561,6 +602,12 @@ fn vs_edge(@builtin(vertex_index) vi: u32, i: Inst) -> EOut {
 @fragment
 fn fs_edge(v: EOut) -> @location(0) vec4<f32> {
     let alpha = clamp(u.view.z * 0.5 + 0.5 - abs(v.across), 0.0, 1.0);
+    if (u.opts.w != 0u) {
+        if (v.inst == u.sel.y && v.inst != 0u) {
+            return vec4<f32>(1.00, 0.85, 0.40, alpha);
+        }
+        return vec4<f32>(0.93, 0.96, 1.00, alpha * 0.92);
+    }
     if (v.inst == u.sel.y && v.inst != 0u) {
         return vec4<f32>(0.10, 0.55, 0.20, alpha);
     }
@@ -1308,6 +1355,8 @@ pub struct Frame {
     pub scan_display: ScanDisplay,
     /// Shadows, ambient occlusion and materials; off, the plain shading.
     pub studio: bool,
+    /// White lines on blue paper: no studio light, every edge drawn.
+    pub blueprint: bool,
     /// The camera's position, and whether the view is orthographic.
     pub eye: Vec3,
     pub ortho: bool,
@@ -2498,7 +2547,7 @@ impl Renderer {
         self.upload_clouds();
         self.prepare_clouds(f, size);
         // The studio light needs meshes to light; until one is here the plain shading draws.
-        let light = self.scene.as_ref().and_then(|s| s.light).filter(|_| f.studio);
+        let light = self.scene.as_ref().and_then(|s| s.light).filter(|_| f.studio && !f.blueprint);
         // The floor is seen from above only: from below its shadows would hang in the air.
         let floor = light.filter(|l| if f.ortho { f.forward.z < -1e-3 } else { f.eye.z > l.floor[2] });
         let u = Uniforms {
@@ -2506,7 +2555,7 @@ impl Renderer {
             light: [f.forward.x, f.forward.y, f.forward.z, 0.0],
             sel: [f.selected_face, f.selected_instance, 0, 0],
             view: [size.0 as f32, size.1 as f32, f.edge_width.clamp(0.5, 8.0), 0.0],
-            opts: [0, f.palette as u32, light.is_some() as u32, 0],
+            opts: [0, f.palette as u32, light.is_some() as u32, f.blueprint as u32],
             grid: f.grid.map_or([0.0; 4], |g| [g.half, g.major, g.minor, 1.0]),
             bg: [f.background[0] as f32, f.background[1] as f32, f.background[2] as f32, 1.0],
             eye: [f.eye.x, f.eye.y, f.eye.z, if f.ortho { 0.0 } else { 1.0 }],
@@ -2580,7 +2629,7 @@ impl Renderer {
                 pass.draw(0..6, 0..1);
             }
             if let Some(s) = self.scene.as_ref() {
-                if f.show_edges && !s.runs.is_empty() {
+                if (f.show_edges || f.blueprint) && !s.runs.is_empty() {
                     // Six vertices per segment, two points per segment: three per point.
                     pass.set_pipeline(&self.edge_pipeline);
                     pass.set_vertex_buffer(1, s.inst_buf.slice(..));

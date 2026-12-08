@@ -213,6 +213,8 @@ pub struct App {
     palette: bool,
     /// Shadows, ambient occlusion and materials.
     studio_light: bool,
+    /// The view drawn as a blueprint.
+    blueprint: bool,
     show_log: bool,
     show_grid: bool,
     /// How mouse drags move the camera.
@@ -322,6 +324,7 @@ impl App {
             edge_width: s.edge_width,
             palette: s.palette,
             studio_light: s.studio_light,
+            blueprint: s.blueprint,
             show_log: s.show_log,
             show_grid: s.show_grid,
             navigation: s.navigation,
@@ -1085,6 +1088,7 @@ impl App {
             grid: self.show_grid,
             palette: self.palette,
             studio: self.studio_light,
+            blueprint: self.blueprint,
             edge_width: self.edge_width,
             feed: self.show_feed,
             paused: self.agent_paused,
@@ -1157,6 +1161,7 @@ impl App {
                 Action::ToggleGrid => self.show_grid = !self.show_grid,
                 Action::TogglePalette => self.palette = !self.palette,
                 Action::ToggleStudio => self.studio_light = !self.studio_light,
+                Action::ToggleBlueprint => self.blueprint = !self.blueprint,
                 Action::EdgeWidth(w) => self.edge_width = w,
                 Action::ToggleFeed => self.show_feed = !self.show_feed,
                 Action::TogglePause => self.agent_paused = !self.agent_paused,
@@ -1619,8 +1624,7 @@ impl App {
             self.hover(ui, &resp, rect);
         }
 
-        let dark = ui.visuals().dark_mode;
-        let f = self.frame(size, if dark { [0.035, 0.04, 0.05] } else { BACKGROUND });
+        let f = self.frame(size, self.background(ui.visuals().dark_mode));
         self.renderer.render(size, &f);
         if let Some(tex) = self.renderer.texture_id {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -2470,6 +2474,7 @@ impl App {
             drawn = (drawn.0.min(Vec3::new(-h, -h, 0.0)), drawn.1.max(Vec3::new(h, h, 0.0)));
         }
         if self.studio_light
+            && !self.blueprint
             && let Some((lo, hi)) = self.renderer.floor_box()
         {
             drawn = (drawn.0.min(lo), drawn.1.max(hi));
@@ -2487,8 +2492,20 @@ impl App {
             clouds: self.scan_draws(),
             scan_display: self.scans.display,
             studio: self.studio_light,
+            blueprint: self.blueprint,
             eye: self.camera.eye(),
             ortho: self.camera.ortho,
+        }
+    }
+
+    /// The colour at the bottom of the view.
+    fn background(&self, dark: bool) -> [f64; 3] {
+        if self.blueprint {
+            BLUEPRINT
+        } else if dark {
+            [0.035, 0.04, 0.05]
+        } else {
+            BACKGROUND
         }
     }
 
@@ -2503,7 +2520,7 @@ impl App {
     /// Redraw the view with the current selection (the self-test captures between frames).
     fn render_now(&mut self) {
         if let Some(size) = self.renderer.size() {
-            let f = self.frame(size, BACKGROUND);
+            let f = self.frame(size, self.background(false));
             self.renderer.render(size, &f);
         }
     }
@@ -2511,7 +2528,7 @@ impl App {
     /// What the scene and the current view cost, for the self-test report.
     fn perf(&mut self) -> Value {
         let Some(size) = self.renderer.size() else { return Value::Null };
-        let f = self.frame(size, BACKGROUND);
+        let f = self.frame(size, self.background(false));
         let frame_ms = self.renderer.bench(size, &f, 30);
         let s = self.renderer.stats;
         json!({
@@ -2840,6 +2857,8 @@ impl App {
 
 /// The bottom of the view's light background, a warm beige; the top is near white.
 const BACKGROUND: [f64; 3] = [0.80, 0.75, 0.66];
+/// Blueprint paper, a deep cyanotype blue.
+const BLUEPRINT: [f64; 3] = [0.09, 0.25, 0.48];
 
 /// The plane of the agent's `new_sketch` ({object, face} | {object} | {base}), as the worker
 /// takes a reference ({obj, sub} | {base}).
@@ -2913,6 +2932,7 @@ impl App {
             edge_width: self.edge_width,
             palette: self.palette,
             studio_light: self.studio_light,
+            blueprint: self.blueprint,
             show_grid: self.show_grid,
             show_log: self.show_log,
             show_check: self.validation.show,
