@@ -7,6 +7,11 @@
 //! The script is written to a fresh private directory for each run, and the worker must greet
 //! with a random token passed in its environment, so another local user can neither swap the
 //! script nor pose as the worker on the listening port.
+//!
+//! Attached (`vibecad --attach`, a view in a FreeCAD tab), the window starts no FreeCAD: the
+//! FreeCAD that started it connects to the port it announces and serves its own open document,
+//! greeting with the token it gave the window. That FreeCAD also sends events of its own (a
+//! frame with "event" and no id), such as "changed" after an edit made in it.
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
@@ -58,6 +63,8 @@ pub enum Part {
 
 pub enum Event {
     Ready { freecad: String },
+    /// Something the worker tells unasked: "changed", the document was edited in FreeCAD.
+    Notice(String),
     /// Part of the answer to request `id`; its `Reply` follows.
     Stream { id: u64, part: Result<Part, String> },
     Reply(Reply),
@@ -72,8 +79,28 @@ pub struct Worker {
     child: Arc<Mutex<Option<Child>>>,
 }
 
+/// Where the worker comes from.
+enum Source {
+    /// A headless FreeCAD this window starts.
+    Spawn,
+    /// A FreeCAD that started this window, connecting to `listener` with `token`.
+    Attach { listener: TcpListener, token: String },
+}
+
 impl Worker {
     pub fn start(repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_source(Source::Spawn, repaint)
+    }
+
+    /// A worker the FreeCAD that started this window will be: it connects to the returned
+    /// address and greets with `token`.
+    pub fn attach(token: String, repaint: impl Fn() + Send + Sync + 'static) -> Result<(Self, std::net::SocketAddr)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        Ok((Self::with_source(Source::Attach { listener, token }, repaint), addr))
+    }
+
+    fn with_source(source: Source, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx_req) = channel::<(u64, Value)>();
         let (tx_ev, events) = channel::<Event>();
         let log = Arc::new(Mutex::new(VecDeque::new()));
@@ -84,7 +111,7 @@ impl Worker {
             .name("freecad-worker".into())
             .spawn(move || {
                 let r = repaint.clone();
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run(rx_req, &tx_ev, &log2, &child2, &move || r())));
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run(source, rx_req, &tx_ev, &log2, &child2, &move || r())));
                 let why = match outcome {
                     Ok(Ok(())) => "the worker stopped".to_string(),
                     Ok(Err(e)) => format!("{e:#}"),
@@ -213,13 +240,12 @@ fn private_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn run(
-    requests: Receiver<(u64, Value)>,
-    events: &Sender<Event>,
+/// Start a headless FreeCAD on the worker script, told to connect to the returned listener
+/// with the returned token; the script's private directory goes once it has connected.
+fn spawn_freecad(
     log: &Arc<Mutex<VecDeque<String>>>,
     child_slot: &Arc<Mutex<Option<Child>>>,
-    repaint: &dyn Fn(),
-) -> Result<()> {
+) -> Result<(TcpListener, String, PathBuf, PathBuf)> {
     let exe = find_freecad()?;
     let dir = private_dir()?;
     let script = dir.join("vibecad_worker.py");
@@ -255,6 +281,24 @@ fn run(
     }
     *child_slot.lock().unwrap() = Some(child);
 
+    Ok((listener, token, dir, exe))
+}
+
+fn run(
+    source: Source,
+    requests: Receiver<(u64, Value)>,
+    events: &Sender<Event>,
+    log: &Arc<Mutex<VecDeque<String>>>,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    repaint: &dyn Fn(),
+) -> Result<()> {
+    let (listener, token, script_dir, whose) = match source {
+        Source::Spawn => {
+            let (listener, token, dir, exe) = spawn_freecad(log, child_slot)?;
+            (listener, token, Some(dir), exe.display().to_string())
+        }
+        Source::Attach { listener, token } => (listener, token, None, "the FreeCAD this view is in".to_string()),
+    };
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut sock = loop {
@@ -285,13 +329,14 @@ fn run(
     }
     sock.set_read_timeout(None)?;
     // FreeCAD has read the script by now.
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Some(dir) = script_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     let freecad = hello["freecad"].as_str().unwrap_or("?").to_string();
     if !new_enough(&freecad) {
         bail!(
-            "{} is FreeCAD {freecad}; VibeCAD needs FreeCAD {}.{} or newer: install it, or set VIBECAD_FREECAD_CMD \
+            "{whose} is FreeCAD {freecad}; VibeCAD needs FreeCAD {}.{} or newer: install it, or set VIBECAD_FREECAD_CMD \
              to its freecadcmd",
-            exe.display(),
             OLDEST_FREECAD.0,
             OLDEST_FREECAD.1
         );
@@ -328,6 +373,13 @@ fn run(
         };
         // Without its id a reply cannot be matched any more: give up on this worker.
         let header = serde_json::from_slice::<Value>(&raw).context("unreadable reply from the worker")?;
+        if let Some(name) = header["event"].as_str() {
+            if events.send(Event::Notice(name.to_string())).is_err() {
+                break;
+            }
+            repaint();
+            continue;
+        }
         let id = {
             let mut waiting = waiting.lock().unwrap();
             let Some(at) = waiting.iter().position(|w| header["id"].as_u64() == Some(*w)) else {

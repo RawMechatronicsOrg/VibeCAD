@@ -52,6 +52,8 @@ pub enum Action {
     ToggleGrid,
     /// Between the document's colours and a palette colour per default-grey object.
     TogglePalette,
+    /// Shadows, ambient occlusion and materials in the 3D view, or the plain shading.
+    ToggleStudio,
     /// In pixels.
     EdgeWidth(f32),
     ToggleFeed,
@@ -112,6 +114,7 @@ pub struct RibbonState {
     pub log: bool,
     pub grid: bool,
     pub palette: bool,
+    pub studio: bool,
     pub edge_width: f32,
     pub feed: bool,
     pub paused: bool,
@@ -260,6 +263,16 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
                         true,
                         s.palette,
                         "On: objects with FreeCAD's default grey get a colour each. Off: the document's colours only",
+                    );
+                    button(
+                        ui,
+                        &mut out,
+                        Action::ToggleStudio,
+                        Icon::Studio,
+                        "Studio light",
+                        true,
+                        s.studio,
+                        "On: shadows from a key light, shading in corners and grooves, and the materials' shine from FreeCAD. Off: the plain shading, lighter on the GPU",
                     );
                     button(ui, &mut out, Action::ToggleGrid, Icon::Grid, "Grid", true, s.grid, "The ground grid with its scale");
                     button(ui, &mut out, Action::ToggleLog, Icon::Log, "FreeCAD log", true, s.log, "");
@@ -415,6 +428,7 @@ enum Icon {
     Perspective,
     Edges,
     Palette,
+    Studio,
     Log,
     Grid,
     Feed,
@@ -570,6 +584,15 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             for (x, y, rgb) in [(0.32, 0.38, [158, 188, 222]), (0.68, 0.38, [228, 178, 156]), (0.5, 0.7, [166, 206, 166])] {
                 p.circle(at(x, y), r.width() * 0.22, Color32::from_rgb(rgb[0], rgb[1], rgb[2]), s);
             }
+        }
+        Icon::Studio => {
+            // A lamp lighting a ball that casts a shadow.
+            p.circle_stroke(at(0.25, 0.22), r.width() * 0.1, s);
+            for (dx, dy) in [(0.0f32, -1.0f32), (-1.0, 0.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+                p.line_segment([at(0.25 + dx * 0.16, 0.22 + dy * 0.16), at(0.25 + dx * 0.23, 0.22 + dy * 0.23)], s);
+            }
+            p.circle_stroke(at(0.6, 0.55), r.width() * 0.22, s);
+            p.add(egui::Shape::ellipse_filled(at(0.72, 0.9), vec2(r.width() * 0.26, r.height() * 0.06), c.gamma_multiply(0.6)));
         }
         Icon::Grid => {
             // The ground grid seen from above at an angle: a parallelogram with its lattice.

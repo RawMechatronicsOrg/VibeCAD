@@ -25,6 +25,8 @@ pub struct Settings {
     /// Pixels, 1 to 4.
     pub edge_width: f32,
     pub palette: bool,
+    /// Shadows, ambient occlusion and materials in the 3D view.
+    pub studio_light: bool,
     pub show_grid: bool,
     pub show_log: bool,
     /// The validators' panel (EDIT → Check) is open.
@@ -45,6 +47,7 @@ impl Default for Settings {
             show_edges: true,
             edge_width: 1.5,
             palette: true,
+            studio_light: true,
             show_grid: true,
             show_log: false,
             show_check: false,
@@ -67,6 +70,7 @@ impl Settings {
             "show_edges": self.show_edges,
             "edge_width": self.edge_width,
             "palette": self.palette,
+            "studio_light": self.studio_light,
             "show_grid": self.show_grid,
             "show_log": self.show_log,
             "show_check": self.show_check,
@@ -90,6 +94,7 @@ impl Settings {
             show_edges: get(v, "show_edges", d.show_edges),
             edge_width: if edge_width.is_finite() { edge_width.clamp(1.0, 4.0) } else { d.edge_width },
             palette: get(v, "palette", d.palette),
+            studio_light: get(v, "studio_light", d.studio_light),
             show_grid: get(v, "show_grid", d.show_grid),
             show_log: get(v, "show_log", d.show_log),
             show_check: get(v, "show_check", d.show_check),

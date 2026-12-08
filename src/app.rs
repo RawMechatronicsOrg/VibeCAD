@@ -30,6 +30,8 @@ mod validation;
 #[derive(Clone)]
 enum Pending {
     Open(PathBuf),
+    /// The document of the FreeCAD this view is a tab of.
+    Attach,
     Tree,
     Scene { fit: bool },
     Props,
@@ -208,6 +210,8 @@ pub struct App {
     edge_width: f32,
     /// Default-grey objects get a palette colour each.
     palette: bool,
+    /// Shadows, ambient occlusion and materials.
+    studio_light: bool,
     show_log: bool,
     show_grid: bool,
     /// How mouse drags move the camera.
@@ -258,14 +262,51 @@ pub struct App {
     update: update::Check,
     /// The scans of the document, read or being read.
     scans: scans::Scans,
+    /// Only the 3D view, of the document open in the FreeCAD this window is a tab of.
+    attached: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, profile: Profile, s: Settings, problem: Option<String>) -> Self {
+        Self::with_worker(cc, start_worker(&cc.egui_ctx), false, open, profile, s, problem)
+    }
+
+    /// The view of a FreeCAD tab (`vibecad --attach`): the FreeCAD that started it gives a
+    /// token in VIBECAD_TOKEN and reads one line of JSON from stdout, the address to connect
+    /// to and the window to take into its tab: {"addr", "window"}.
+    pub fn attached(cc: &eframe::CreationContext<'_>, profile: Profile, s: Settings) -> anyhow::Result<Self> {
+        use eframe::wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
+        use std::io::Write as _;
+        let token = std::env::var("VIBECAD_TOKEN").ok().filter(|t| t.len() >= 16);
+        let token = token.ok_or_else(|| anyhow::anyhow!("--attach needs the token of the FreeCAD that starts it in VIBECAD_TOKEN"))?;
+        let window = match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => json!(h.hwnd.get()),
+            Ok(RawWindowHandle::Xlib(h)) => json!(h.window),
+            Ok(RawWindowHandle::Xcb(h)) => json!(h.window.get()),
+            _ => Value::Null,
+        };
+        let ctx = cc.egui_ctx.clone();
+        let (worker, addr) = Worker::attach(token, move || ctx.request_repaint())?;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", json!({ "addr": addr.to_string(), "window": window }))?;
+        out.flush()?;
+        Ok(Self::with_worker(cc, worker, true, None, profile, s, None))
+    }
+
+    fn with_worker(
+        cc: &eframe::CreationContext<'_>,
+        worker: Worker,
+        attached: bool,
+        open: Option<PathBuf>,
+        profile: Profile,
+        s: Settings,
+        problem: Option<String>,
+    ) -> Self {
         let rs = cc.wgpu_render_state.as_ref().expect("VibeCAD needs the wgpu renderer");
         let ctx = cc.egui_ctx.clone();
         App {
-            worker: start_worker(&ctx),
+            worker,
+            attached,
             ctx,
             freecad: None,
             worker_error: None,
@@ -284,6 +325,7 @@ impl App {
             show_edges: s.show_edges,
             edge_width: s.edge_width,
             palette: s.palette,
+            studio_light: s.studio_light,
             show_log: s.show_log,
             show_grid: s.show_grid,
             navigation: s.navigation,
@@ -296,6 +338,8 @@ impl App {
             last_load: None,
             bridge: if SelfTest::from_env().is_some() {
                 Err("off in the self-test".into()) // it would take the user's window's agent.json
+            } else if attached {
+                Err("off in a FreeCAD tab: the agent works through FreeCAD's own bridge".into())
             } else {
                 let c = cc.egui_ctx.clone();
                 Bridge::start(move || c.request_repaint()).map_err(|e| format!("agent bridge: {e:#}"))
@@ -319,7 +363,7 @@ impl App {
             validation: validation::Validation::new(s.show_check),
             sketch: None,
             scans: scans::Scans::new(s.scan_display),
-            update: if SelfTest::from_env().is_some() {
+            update: if SelfTest::from_env().is_some() || attached {
                 update::Check::default()
             } else {
                 let c = cc.egui_ctx.clone();
@@ -625,9 +669,24 @@ impl App {
             match ev {
                 Event::Ready { freecad } => {
                     self.freecad = Some(freecad);
-                    if let Some(p) = self.open_on_ready.take() {
+                    if self.attached {
+                        self.opened_at = Some(Instant::now());
+                        self.request("attach", json!({}), Pending::Attach);
+                    } else if let Some(p) = self.open_on_ready.take() {
                         self.open(p);
                     }
+                }
+                // FreeCAD changed its document: show it as it is now.
+                Event::Notice(n) if n == "changed" => {
+                    if self.doc_label.is_some() {
+                        self.refresh();
+                    }
+                }
+                Event::Notice(_) => {}
+                Event::Died(e) if self.attached => {
+                    // The FreeCAD this view belongs to went away, or closed the tab.
+                    eprintln!("vibecad --attach: {e}");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Event::Died(e) => {
                     let why = format!("FreeCAD stopped: {e}");
@@ -682,11 +741,14 @@ impl App {
         let Body::Json(v) = body;
         {
             match kind {
-                Pending::Open(path) => {
+                kind @ (Pending::Open(_) | Pending::Attach) => {
                     self.sketch = None;
                     self.validation.clear();
                     self.doc_label = v["label"].as_str().map(str::to_string);
-                    self.doc_path = Some(path);
+                    self.doc_path = match kind {
+                        Pending::Open(path) => Some(path),
+                        _ => v["path"].as_str().map(PathBuf::from),
+                    };
                     self.selection = None;
                     self.props = None;
                     self.scene = None;
@@ -1017,6 +1079,7 @@ impl App {
             log: self.show_log,
             grid: self.show_grid,
             palette: self.palette,
+            studio: self.studio_light,
             edge_width: self.edge_width,
             feed: self.show_feed,
             paused: self.agent_paused,
@@ -1088,6 +1151,7 @@ impl App {
                 Action::ToggleLog => self.show_log = !self.show_log,
                 Action::ToggleGrid => self.show_grid = !self.show_grid,
                 Action::TogglePalette => self.palette = !self.palette,
+                Action::ToggleStudio => self.studio_light = !self.studio_light,
                 Action::EdgeWidth(w) => self.edge_width = w,
                 Action::ToggleFeed => self.show_feed = !self.show_feed,
                 Action::TogglePause => self.agent_paused = !self.agent_paused,
@@ -2412,6 +2476,9 @@ impl App {
             grid,
             clouds: self.scan_draws(),
             scan_display: self.scans.display,
+            studio: self.studio_light,
+            eye: self.camera.eye(),
+            ortho: self.camera.ortho,
         }
     }
 
@@ -2835,6 +2902,7 @@ impl App {
             show_edges: self.show_edges,
             edge_width: self.edge_width,
             palette: self.palette,
+            studio_light: self.studio_light,
             show_grid: self.show_grid,
             show_log: self.show_log,
             show_check: self.validation.show,
@@ -2844,6 +2912,21 @@ impl App {
             maximized: self.maximized,
             scan_display: self.scans.display,
         }
+    }
+
+    /// A FreeCAD tab's only words: the last error, over the bottom of the view; a click on it
+    /// lets it go.
+    fn attached_status(&mut self, ctx: &egui::Context) {
+        let (Some(view), Some(error)) = (self.view_rect, self.error.clone()) else { return };
+        egui::Area::new(egui::Id::unique("attached-error"))
+            .fixed_pos(view.left_bottom() + egui::vec2(10.0, -34.0))
+            .show(ctx, |ui| {
+                let text = egui::RichText::new(error).color(egui::Color32::from_rgb(255, 120, 110));
+                let r = egui::Frame::popup(ui.style()).show(ui, |ui| ui.add(egui::Label::new(text).sense(egui::Sense::click())));
+                if r.inner.clicked() {
+                    self.error = None;
+                }
+            });
     }
 
     /// Follow the window's size and keep the settings.
@@ -2891,6 +2974,14 @@ impl eframe::App for App {
         }
         self.handle_events(&ctx);
         self.poll_scans();
+        if self.attached {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+            self.attached_status(&ctx);
+            if self.busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
         self.agent_calls(&ctx);
         self.shortcuts(&ctx);
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));

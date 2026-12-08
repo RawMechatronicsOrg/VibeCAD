@@ -1,5 +1,6 @@
 """VibeCAD in FreeCAD: the agent bridge `vibecad --mcp` talks to, the agent's panel, the
-marking menu with its previews, scans drawn from VibeCAD's scan cache, and the ground grid.
+marking menu with its previews, scans drawn from VibeCAD's scan cache, the ground grid, and
+VibeCAD's own 3D view of a document in a tab (viewer.py).
 
 `start()` runs from InitGui.py; the parts start once FreeCAD's main window is up. Each part
 that fails to start says so in the report view and leaves the others working."""
@@ -42,6 +43,9 @@ class _Manipulator:
             items.append({"insert": "VibeCAD_ImportScan", "menuItem": "Std_Export"})
         if "VibeCAD_Grid" in Gui.listCommands():
             items.append({"append": "VibeCAD_Grid", "menuItem": "Std_AxisCross"})
+        if "VibeCAD_View" in Gui.listCommands():
+            after = "VibeCAD_Grid" if "VibeCAD_Grid" in Gui.listCommands() else "Std_AxisCross"
+            items.append({"append": "VibeCAD_View", "menuItem": after})
         return items
 
 
@@ -63,7 +67,7 @@ def _start_parts():
     else:
         _log("agent bridge on 127.0.0.1:%d (%s)" % (b.port, b.file))
     Gui.addCommand("VibeCAD_AgentPanel", _ShowPanel())
-    for name in ("scans", "marking", "grid"):
+    for name in ("scans", "marking", "grid", "viewer"):
         try:
             module = __import__("vibecad_addon." + name, fromlist=["start"])
             module.start()

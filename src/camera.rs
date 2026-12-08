@@ -174,7 +174,7 @@ impl Frustum {
 
 // Right-handed view and projection matrices with wgpu's 0..1 depth range.
 
-fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
     let f = (center - eye).normalize();
     let s = f.cross(up).normalize();
     let u = s.cross(f);
@@ -197,7 +197,7 @@ fn perspective_rh(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     )
 }
 
-fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+pub(crate) fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
     let (rw, rh, r) = (1.0 / (right - left), 1.0 / (top - bottom), 1.0 / (near - far));
     Mat4::from_cols(
         Vec4::new(2.0 * rw, 0.0, 0.0, 0.0),

@@ -164,6 +164,45 @@ class GuiWorker(W.Worker):
         self.edited = False
         return {"path": req["path"]}
 
+    def cmd_attach(self, req):
+        """The document, for a VibeCAD view in a tab of this FreeCAD (see viewer.py)."""
+        return {"name": self.doc.Name, "label": self.doc.Label, "path": self.doc.FileName or None}
+
+    # Colours and finishes are the view's own, as FreeCAD draws them now: the headless worker
+    # reads them from GuiDocument.xml, which here is only what was last saved.
+
+    def _appearance(self, o):
+        """The materials FreeCAD's view draws `o` with: one per face, or one for all; a link
+        that does not override its object's shows the object's."""
+        vo = getattr(o, "ViewObject", None)
+        if vo is None:
+            return []
+        if o.TypeId in W.LINK_TYPES:
+            if getattr(vo, "OverrideMaterial", False) and getattr(vo, "ShapeMaterial", None) is not None:
+                return [vo.ShapeMaterial]
+            linked = o.getLinkedObject(True)
+            return self._appearance(linked) if linked is not None and linked is not o else []
+        try:
+            return list(getattr(vo, "ShapeAppearance", None) or [])
+        except Exception:
+            return []
+
+    def _face_colors(self, o, n):
+        materials = [] if o.isDerivedFrom("Sketcher::SketchObject") else self._appearance(o)
+        if not materials:
+            return super()._face_colors(o, n)
+        colors = [tuple(round(c, 4) for c in m.DiffuseColor[:3]) + (round(1.0 - m.Transparency, 4),) for m in materials]
+        if len(colors) == n and n <= W.MAX_FACE_COLORS:
+            return colors
+        return [colors[0]] * max(n, 1)
+
+    def _finish(self, o):
+        materials = self._appearance(o)
+        if not materials:
+            return None
+        m = materials[0]
+        return W.material_finish(tuple(m.SpecularColor[:3]), m.Shininess)
+
     def cmd_open(self, req):
         raise ValueError("open documents through FreeCAD (see `open_document`)")
 

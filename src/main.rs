@@ -41,10 +41,20 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let open = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-    // The self-test starts from the defaults and leaves the user's settings alone.
-    let (profile, settings, problem) =
-        if std::env::var_os("VIBECAD_SELFTEST").is_some() { (profile::Profile::off(), Default::default(), None) } else { profile::Profile::load() };
+    // `vibecad --attach`: only the 3D view, of the document open in the FreeCAD that started it
+    // (see `Worker::attach`), to be embedded in a tab of FreeCAD's window.
+    let attach = std::env::args_os().nth(1).is_some_and(|a| a == "--attach");
+    let open = if attach { None } else { std::env::args_os().nth(1).map(std::path::PathBuf::from) };
+    // The self-test starts from the defaults and leaves the user's settings alone; a view in
+    // FreeCAD reads them and keeps nothing (the window's size is FreeCAD's tab's).
+    let (profile, settings, problem) = if std::env::var_os("VIBECAD_SELFTEST").is_some() {
+        (profile::Profile::off(), Default::default(), None)
+    } else if attach {
+        let (_, settings, _) = profile::Profile::load();
+        (profile::Profile::off(), settings, None)
+    } else {
+        profile::Profile::load()
+    };
     // Ask the GPU for the buffer sizes it really has: wgpu's defaults stop at 256 MB, which a
     // large assembly passes.
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
@@ -62,13 +72,27 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size(settings.window_size)
-            .with_maximized(settings.maximized)
-            .with_title("VibeCAD"),
+        viewport: if attach {
+            // FreeCAD takes the window into its tab: no frame, no taskbar button of its own.
+            eframe::egui::ViewportBuilder::default()
+                .with_inner_size([800.0, 600.0])
+                .with_decorations(false)
+                .with_taskbar(false)
+                .with_title("VibeCAD view")
+        } else {
+            eframe::egui::ViewportBuilder::default()
+                .with_inner_size(settings.window_size)
+                .with_maximized(settings.maximized)
+                .with_title("VibeCAD")
+        },
         ..Default::default()
     };
-    eframe::run_native("VibeCAD", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, open, profile, settings, problem)))))
+    eframe::run_native("VibeCAD", options, Box::new(move |cc| {
+        if attach {
+            return app::App::attached(cc, profile, settings).map(|a| Box::new(a) as Box<dyn eframe::App>).map_err(|e| e.into());
+        }
+        Ok(Box::new(app::App::new(cc, open, profile, settings, problem)))
+    }))
 }
 
 /// `vibecad --scan-cache <file>`: the scan's cache, built when there is none for the file as it

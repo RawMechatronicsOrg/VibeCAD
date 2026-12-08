@@ -2581,6 +2581,9 @@ class Worker(Modelling):
                 inst["color"] = colors[0]
             else:
                 inst["face_colors"] = colors
+            finish = self._finish(o)
+            if finish is not None:
+                inst["finish"] = list(finish)
             instances.append(inst)
         total = sum(m["faces"] for m in meshes)
         self._send({"id": rid, "partial": True, "stream": "boxes", "tolerance": tol, "bbox": bbox_list,
@@ -2923,6 +2926,16 @@ class Worker(Modelling):
         if len(colors) == n and n <= MAX_FACE_COLORS:
             return [tuple(c) for c in colors]
         return [tuple(colors[0])] * max(n, 1)
+
+    def _finish(self, o):
+        """The object's (specular r, g, b, shininess) when its appearance has one of its own; a
+        link shows its object's."""
+        finish = self.gui.get(o.Name, {}).get("finish")
+        if finish is None and o.TypeId in ("App::Link", "App::LinkElement"):
+            linked = o.getLinkedObject(True)
+            if linked is not None and linked.Document == o.Document:
+                finish = self.gui.get(linked.Name, {}).get("finish")
+        return finish
 
 
 def solid_bodies(doc):
@@ -4299,7 +4312,9 @@ def read_gui_document(path):
                     elif pname == "ShapeAppearance":
                         ml = prop.find("MaterialList")
                         if ml is not None and ml.get("file") in files:
-                            entry["colors"] = parse_material_list(files[ml.get("file")])
+                            entry["colors"], finishes = parse_material_list(files[ml.get("file")])
+                            if finishes and finishes[0] is not None:
+                                entry["finish"] = finishes[0]
                     elif pname == "DiffuseColor" and "colors" not in entry:
                         cl = prop.find("ColorList")
                         if cl is not None and cl.get("file") in files:
@@ -4334,23 +4349,40 @@ def unpack_color(packed, transparency=None):
 def parse_material_list(data):
     """App::PropertyMaterialList file: u32 count, then per material four packed colours
     (ambient, diffuse, specular, emissive), f32 shininess, f32 transparency and three
-    length-prefixed strings (image, image path, uuid)."""
-    colors = []
+    length-prefixed strings (image, image path, uuid).
+
+    Returns the diffuse colours and, per material, its finish: (specular r, g, b, shininess),
+    or None for FreeCAD's default finish, which the view draws as plastic."""
+    colors, finishes = [], []
     try:
         (count,) = struct.unpack_from("<I", data, 0)
         off = 4
         for _ in range(count):
-            _amb, diffuse, _spec, _emi = struct.unpack_from("<IIII", data, off)
+            _amb, diffuse, spec, _emi = struct.unpack_from("<IIII", data, off)
             off += 16
-            _shin, transp = struct.unpack_from("<ff", data, off)
+            shin, transp = struct.unpack_from("<ff", data, off)
             off += 8
             for _s in range(3):
                 (ln,) = struct.unpack_from("<I", data, off)
                 off += 4 + ln
             colors.append(unpack_color(diffuse, transparency=transp))
+            finishes.append(material_finish(unpack_color(spec)[:3], shin))
     except struct.error:
         pass
-    return colors
+    return colors, finishes
+
+
+# FreeCAD's default appearance: specular 0.533 grey, shininess 0.9.
+DEFAULT_SPECULAR, DEFAULT_SHININESS = 0.5333, 0.9
+
+
+def material_finish(specular, shininess):
+    """(specular r, g, b, shininess) of an appearance someone chose, None for the default."""
+    if not all(math.isfinite(v) for v in (*specular, shininess)):
+        return None
+    if all(abs(c - DEFAULT_SPECULAR) < 0.01 for c in specular) and abs(shininess - DEFAULT_SHININESS) < 0.01:
+        return None
+    return (*specular, round(min(max(shininess, 0.0), 1.0), 4))
 
 
 def parse_color_list(data):

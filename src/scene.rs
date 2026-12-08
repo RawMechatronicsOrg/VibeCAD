@@ -96,6 +96,9 @@ pub struct InstanceInfo {
     pub bbox: Option<(Vec3, Vec3)>,
     /// As the worker sent them: one colour, or one per face.
     pub colors: Vec<[u8; 4]>,
+    /// The specular colour and shininess (alpha) of an appearance chosen in FreeCAD; `None` for
+    /// FreeCAD's default finish, which is drawn as plastic.
+    pub finish: Option<[u8; 4]>,
 }
 
 impl InstanceInfo {
@@ -200,6 +203,7 @@ pub fn parse_boxes(header: &Value) -> Result<SceneData> {
             Some(list) => list.iter().map(rgba).collect(),
             None => vec![rgba(&inst["color"])],
         };
+        let finish = inst["finish"].as_array().filter(|a| a.len() == 4).map(|_| rgba(&inst["finish"]));
         // The corners of the shape's box, placed, bound the placed shape.
         let bbox = info.local_box.and_then(|(a, b)| {
             bounds((0..8).map(|c| {
@@ -217,6 +221,7 @@ pub fn parse_boxes(header: &Value) -> Result<SceneData> {
             face_base: None,
             bbox,
             colors,
+            finish,
         });
     }
     let bbox = instances.iter().filter_map(|i| i.bbox).reduce(|(a, b), (lo, hi)| (a.min(lo), b.max(hi)));
@@ -491,7 +496,8 @@ mod tests {
                  "face_colors": [[0,1,0,1], [0,0,1,1]]},
                 // mirrored in x and lifted 5 along z
                 {"obj": "C", "label": "C", "mesh": 0, "matrix": [-1,0,0,0, 0,1,0,0, 0,0,1,5, 0,0,0,1], "color": [1,1,1,1]},
-                {"obj": "D", "label": "D", "mesh": 1, "matrix": [1,0,0,0, 0,1,0,-20, 0,0,1,0, 0,0,0,1], "color": [0,0,0,1]}
+                {"obj": "D", "label": "D", "mesh": 1, "matrix": [1,0,0,0, 0,1,0,-20, 0,0,1,0, 0,0,0,1], "color": [0,0,0,1],
+                 "finish": [0.8, 0.8, 0.8, 0.6]}
             ]
         })
     }
@@ -523,6 +529,8 @@ mod tests {
         assert_eq!(s.bbox, Some((Vec3::new(-2.0, -20.0, 0.0), Vec3::new(12.0, 2.0, 7.0))));
         assert_eq!(s.total_instance_faces, 3 * 2 + 6);
         assert_eq!(s.instances.iter().map(InstanceInfo::mirrored).collect::<Vec<_>>(), [false, false, true, false]);
+        // only D chose a finish: specular 0.8 grey, shininess 0.6
+        assert_eq!(s.instances.iter().map(|i| i.finish).collect::<Vec<_>>(), [None, None, None, Some([204, 204, 204, 153])]);
     }
 
     #[test]

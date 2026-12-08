@@ -23,7 +23,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use glam::{DMat4, Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt as _;
 
-use crate::camera::Frustum;
+use crate::camera::{Frustum, look_at_rh, orthographic_rh};
 use crate::cloud::{self, Cloud};
 use crate::scene::{DEFAULT_COLOR, InstanceInfo, MeshBatch, SceneData, Vertex};
 
@@ -51,9 +51,13 @@ struct U {
     light: vec4<f32>,       // xyz: direction the camera looks in
     sel: vec4<u32>,         // x: selected face id, y: selected instance id
     view: vec4<f32>,        // x, y: viewport in pixels, z: edge width in pixels
-    opts: vec4<u32>,        // y: palette colours on
+    opts: vec4<u32>,        // y: palette colours on, z: studio light on
     grid: vec4<f32>,        // ground grid: half size, major step, minor step (mm)
     bg: vec4<f32>,          // background colour at the bottom of the view
+    eye: vec4<f32>,         // xyz: the camera's position, w: 1 in perspective, 0 orthographic
+    shadow_proj: mat4x4<f32>, // document coordinates to the key light's shadow map
+    key: vec4<f32>,         // xyz: toward the key light, w: a shadow map texel in mm (0: no map)
+    floor: vec4<f32>,       // the floor under the scene: x, y its centre, z its height, w its radius
 };
 @group(0) @binding(0) var<uniform> u: U;
 // One RGBA8 colour per global face id - 1.
@@ -77,6 +81,8 @@ struct Inst {
     // x: 1-based instance id, y: faces before this instance, z: palette colour (RGBA8, 0: none),
     // w: the object's own colour (RGBA8), for its box while the mesh is not here
     @location(10) ids: vec4<u32>,
+    // The appearance's specular colour and shininess (RGBA8), 0 for FreeCAD's default finish.
+    @location(11) finish: u32,
 };
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -84,7 +90,15 @@ struct VOut {
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) face: u32,
     @location(3) @interpolate(flat) inst: u32,
+    @location(4) world: vec3<f32>,
+    @location(5) @interpolate(flat) finish: u32,
 };
+
+// What the studio light reads besides the uniforms: the key light's shadow map and this frame's
+// ambient occlusion, one value per pixel. Group 1 is the scans'.
+@group(2) @binding(0) var shadow_map: texture_depth_2d;
+@group(2) @binding(1) var shadow_cmp: sampler_comparison;
+@group(2) @binding(2) var occlusion: texture_2d<f32>;
 
 fn model(i: Inst) -> mat4x4<f32> {
     return mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
@@ -103,16 +117,26 @@ fn vs_face(v: VIn, i: Inst) -> VOut {
     }
     o.face = face + 1u;
     o.inst = i.ids.x;
+    o.world = world.xyz / world.w;
+    o.finish = i.finish;
     return o;
+}
+
+// Toward the eye from a point: the same everywhere in an orthographic view.
+fn view_dir(world: vec3<f32>) -> vec3<f32> {
+    return select(-u.light.xyz, normalize(u.eye.xyz - world), u.eye.w > 0.5);
+}
+
+// The face's normal turned toward the eye. Two-sided: open shells and flipped faces still read
+// as surfaces.
+fn facing_normal(v: VOut, to_eye: vec3<f32>) -> vec3<f32> {
+    // A vertex used only by degenerate triangles has no normal; do not let it turn into NaN.
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v.normal), dot(v.normal, v.normal) > 1e-20);
+    return select(n, -n, dot(n, to_eye) < 0.0);
 }
 
 @fragment
 fn fs_face(v: VOut) -> @location(0) vec4<f32> {
-    // A vertex used only by degenerate triangles has no normal; do not let it turn into NaN.
-    var n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v.normal), dot(v.normal, v.normal) > 1e-20);
-    let to_eye = -u.light.xyz;
-    // Two-sided: open shells and flipped faces still read as surfaces.
-    n = select(n, -n, dot(n, to_eye) < 0.0);
     var base = v.color.rgb;
     if (v.inst == u.sel.y && v.inst != 0u) {
         base = mix(base, vec3<f32>(0.35, 0.85, 0.45), 0.35);
@@ -120,7 +144,164 @@ fn fs_face(v: VOut) -> @location(0) vec4<f32> {
     if (v.face == u.sel.x && v.face != 0u) {
         base = mix(base, vec3<f32>(0.20, 0.75, 1.00), 0.65);
     }
-    return vec4<f32>(shade(base, n, to_eye), 1.0);
+    if (u.opts.z != 0u) {
+        let to_eye = view_dir(v.world);
+        let n = facing_normal(v, to_eye);
+        return vec4<f32>(studio(base, n, to_eye, v.world, vec2<i32>(v.clip.xy), v.finish), 1.0);
+    }
+    let to_eye = -u.light.xyz;
+    return vec4<f32>(shade(base, facing_normal(v, to_eye), to_eye), 1.0);
+}
+
+// The normal pass before a studio-lit frame: the faces' normals and depth, which the ambient
+// occlusion pass reads.
+@fragment
+fn fs_normal(v: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(facing_normal(v, view_dir(v.world)), 1.0);
+}
+
+// The key light's depth, for its shadow map.
+@vertex
+fn vs_shadow(v: VIn, i: Inst) -> @builtin(position) vec4<f32> {
+    return u.shadow_proj * (model(i) * vec4<f32>(v.pos, 1.0));
+}
+
+const PI: f32 = 3.14159265;
+// Irradiance of the key light and of the headlight that fills in where it does not reach.
+const KEY_LIGHT: f32 = 2.4;
+const HEAD_LIGHT: f32 = 0.32;
+const EXPOSURE: f32 = 1.15;
+
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Share of the key light that reaches a point: 1 lit, 0 in shadow, soft at the edges.
+fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (u.key.w <= 0.0) {
+        return 1.0;
+    }
+    // Pushed out along the normal by two texels, so a lit face does not shadow itself.
+    let p = u.shadow_proj * vec4<f32>(world + n * u.key.w * 2.0, 1.0);
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || p.z > 1.0) {
+        return 1.0;
+    }
+    var disc = array<vec2<f32>, 12>(
+        vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074), vec2<f32>(-0.696, 0.457), vec2<f32>(-0.203, 0.621),
+        vec2<f32>(0.962, -0.195), vec2<f32>(0.473, -0.480), vec2<f32>(0.519, 0.767), vec2<f32>(0.185, -0.893),
+        vec2<f32>(0.507, 0.064), vec2<f32>(0.896, 0.412), vec2<f32>(-0.322, -0.933), vec2<f32>(-0.792, -0.598));
+    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    var lit = 0.0;
+    for (var i = 0; i < 12; i++) {
+        lit += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + disc[i] * texel * 2.0, p.z);
+    }
+    return lit / 12.0;
+}
+
+fn ggx(nh: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+fn smith(nv: f32, nl: f32, rough: f32) -> f32 {
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    return nv / (nv * (1.0 - k) + k) * nl / (nl * (1.0 - k) + k);
+}
+
+fn schlick(f0: vec3<f32>, c: f32) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - c, 5.0);
+}
+
+// The share of the environment a surface reflects, by its roughness and how steeply it is seen
+// (Karis' fit of the split-sum lookup table).
+fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
+// The studio a shiny part reflects: the view's sky over a darker floor, a large soft box where
+// the key light is and a fainter one across from it. Rougher surfaces see it blurred.
+fn environment(r: vec3<f32>, rough: f32) -> vec3<f32> {
+    let horizon = to_linear(u.bg.rgb);
+    let top = to_linear(mix(u.bg.rgb, vec3<f32>(1.0), 0.85));
+    let blur = mix(0.04, 0.9, rough);
+    let sky = mix(horizon, top, clamp(r.z, 0.0, 1.0));
+    var c = mix(horizon * 0.3, sky, smoothstep(-blur, blur, r.z));
+    let sharp = mix(500.0, 5.0, rough);
+    let fill = normalize(vec3<f32>(-u.key.x, -u.key.y, u.key.z * 0.5));
+    c += vec3<f32>(pow(max(dot(r, u.key.xyz), 0.0), sharp) * mix(5.0, 1.0, rough));
+    c += vec3<f32>(pow(max(dot(r, fill), 0.0), sharp) * mix(2.0, 0.4, rough));
+    return c;
+}
+
+// Filmic curve (Narkowicz's fit of ACES): bright parts roll off instead of clipping.
+fn tonemap(c: vec3<f32>) -> vec3<f32> {
+    let x = c * EXPOSURE;
+    let mapped = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(mapped, vec3<f32>(1.0 / 2.2));
+}
+
+// Physically based shading under the studio light: a key light that casts shadows, a headlight,
+// the environment's light and reflections, darkened by ambient occlusion. `finish` is the
+// appearance's specular colour and shininess from FreeCAD; without one the part is plastic.
+fn studio(srgb: vec3<f32>, n: vec3<f32>, v: vec3<f32>, world: vec3<f32>, px: vec2<i32>, finish: u32) -> vec3<f32> {
+    let albedo = to_linear(srgb);
+    var f0 = vec3<f32>(0.04);
+    var rough = 0.42;
+    if (finish != 0u) {
+        let f = unpack4x8unorm(finish);
+        f0 = clamp(0.9 * f.rgb * f.rgb, vec3<f32>(0.02), vec3<f32>(0.95));
+        // Coin's Phong exponent is 128 times the shininess; its GGX equivalent.
+        rough = clamp(sqrt(sqrt(2.0 / (128.0 * f.a + 2.0))), 0.08, 1.0);
+    }
+    let nv = max(dot(n, v), 1e-3);
+    let l = u.key.xyz;
+    let nl = max(dot(n, l), 0.0);
+    let h = normalize(l + v);
+    let fk = schlick(f0, max(dot(v, h), 0.0));
+    let spec = ggx(max(dot(n, h), 0.0), rough * rough) * smith(nv, nl, rough) * fk / (4.0 * nv * max(nl, 1e-3));
+    let key = ((vec3<f32>(1.0) - fk) * albedo / PI + spec) * nl * KEY_LIGHT * shadow_at(world, n);
+    let occ = textureLoad(occlusion, px, 0).r;
+    let head = albedo * (vec3<f32>(1.0) - f0) * nv * HEAD_LIGHT * mix(1.0, occ, 0.5);
+    let fr = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let sky = mix(to_linear(u.bg.rgb) * 0.3, to_linear(mix(u.bg.rgb, vec3<f32>(1.0), 0.85)), n.z * 0.5 + 0.5) * 0.6;
+    let ambient = (albedo * (vec3<f32>(1.0) - fr) * sky + environment(reflect(-v, n), rough) * env_brdf(f0, rough, nv)) * occ;
+    return tonemap(key + head + ambient);
+}
+
+// The floor under the scene in studio light: only the shadows and occlusion on it, over the
+// background, fading out toward its rim.
+struct FOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) p: vec2<f32>,
+};
+
+@vertex
+fn vs_floor(@builtin(vertex_index) i: u32) -> FOut {
+    var corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+                                      vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let p = u.floor.xy + corners[i] * u.floor.w;
+    var o: FOut;
+    o.clip = u.view_proj * vec4<f32>(p, u.floor.z, 1.0);
+    o.p = p;
+    return o;
+}
+
+@fragment
+fn fs_floor(v: FOut) -> @location(0) vec4<f32> {
+    let fade = 1.0 - smoothstep(0.45, 1.0, length(v.p - u.floor.xy) / u.floor.w);
+    let lit = shadow_at(vec3<f32>(v.p, u.floor.z), vec3<f32>(0.0, 0.0, 1.0));
+    let occ = textureLoad(occlusion, vec2<i32>(v.clip.xy), 0).r;
+    return vec4<f32>(0.02, 0.025, 0.035, (1.0 - lit * occ) * 0.55 * fade);
+}
+
+@fragment
+fn fs_floor_normal(v: FOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 1.0, 1.0);
 }
 
 // Plastic, lit in linear light and written back as sRGB: a soft sky and ground, a headlight and
@@ -504,6 +685,122 @@ fn mesh_color(v: MOut) -> vec4<f32> {
 }
 "#;
 
+/// Ambient occlusion for the studio light, from the normal pass: how much of the hemisphere
+/// over each pixel's surface nearby geometry hides, then blurred along x and y where the depth
+/// is alike, so it does not bleed across silhouettes.
+const POST_SHADER: &str = r#"
+struct P {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    forward: vec4<f32>,     // xyz: direction the camera looks in
+    eye: vec4<f32>,         // xyz: the camera's position, w: 1 in perspective, 0 orthographic
+    size: vec4<f32>,        // x, y: the view in pixels, z: the occlusion radius in pixels, w: its strength
+};
+@group(0) @binding(0) var<uniform> p: P;
+@group(1) @binding(0) var depth: texture_depth_2d;
+// The normals for the occlusion pass, the occlusion to blur for the blur passes.
+@group(1) @binding(1) var src: texture_2d<f32>;
+
+@vertex
+fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(corners[i], 0.0, 1.0);
+}
+
+// The document point seen at a pixel (its centre) at a depth.
+fn world_at(px: vec2<f32>, d: f32) -> vec3<f32> {
+    let ndc = vec4<f32>(px.x / p.size.x * 2.0 - 1.0, 1.0 - px.y / p.size.y * 2.0, d, 1.0);
+    let w = p.inv_view_proj * ndc;
+    return w.xyz / w.w;
+}
+
+fn to_eye(world: vec3<f32>) -> vec3<f32> {
+    return select(-p.forward.xyz, normalize(p.eye.xyz - world), p.eye.w > 0.5);
+}
+
+const SAMPLES: u32 = 16u;
+
+@fragment
+fn fs_occlusion(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(frag.xy);
+    let d = textureLoad(depth, px, 0);
+    if (d >= 1.0) {
+        return vec4<f32>(1.0);
+    }
+    let pos = world_at(frag.xy, d);
+    let n = normalize(textureLoad(src, px, 0).xyz);
+    // The radius is a number of pixels: the same look at every zoom.
+    let radius = length(world_at(frag.xy + vec2<f32>(1.0, 0.0), d) - pos) * p.size.z;
+    let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+    let t = normalize(cross(n, a));
+    let b = cross(n, t);
+    // Turned per pixel by interleaved gradient noise: the banding of few samples becomes a
+    // fine pattern, which the blur takes out.
+    let noise = fract(52.9829189 * fract(dot(frag.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let eye = to_eye(pos);
+    var occ = 0.0;
+    for (var i = 0u; i < SAMPLES; i++) {
+        let k = (f32(i) + 0.5) / f32(SAMPLES);
+        let phi = f32(i) * 2.39996323 + noise * 6.2831853;
+        let dir = (t * cos(phi) + b * sin(phi)) * sqrt(k) + n * sqrt(1.0 - k);
+        let s = pos + dir * radius * mix(0.15, 1.0, fract(k * 7.0 + noise));
+        let c = p.view_proj * vec4<f32>(s, 1.0);
+        let ndc = c.xy / c.w;
+        let spx = vec2<f32>((ndc.x * 0.5 + 0.5) * p.size.x, (0.5 - ndc.y * 0.5) * p.size.y);
+        if (c.w <= 0.0 || any(spx < vec2<f32>(0.0)) || any(spx >= p.size.xy)) {
+            continue;
+        }
+        let sd = textureLoad(depth, vec2<i32>(spx), 0);
+        if (sd >= 1.0) {
+            continue;
+        }
+        let q = world_at(floor(spx) + 0.5, sd);
+        // The surface there is nearer the eye than the sample: the sample is inside something.
+        // Occluders farther than the radius from the point count less.
+        let range = clamp(radius / max(length(q - pos), 1e-6), 0.0, 1.0);
+        occ += select(0.0, range, dot(q - s, eye) > radius * 0.03);
+    }
+    return vec4<f32>(clamp(1.0 - occ / f32(SAMPLES) * p.size.w, 0.0, 1.0));
+}
+
+fn blur(frag: vec2<f32>, axis: vec2<i32>) -> vec4<f32> {
+    let px = vec2<i32>(frag);
+    let d0 = textureLoad(depth, px, 0);
+    if (d0 >= 1.0) {
+        return vec4<f32>(1.0);
+    }
+    let p0 = world_at(frag, d0);
+    let eye = to_eye(p0);
+    let pixel = length(world_at(frag + vec2<f32>(1.0, 0.0), d0) - p0);
+    let last = vec2<i32>(p.size.xy) - vec2<i32>(1);
+    var sum = 0.0;
+    var weights = 0.0;
+    for (var i = -4; i <= 4; i++) {
+        let q = clamp(px + axis * i, vec2<i32>(0), last);
+        let d = textureLoad(depth, q, 0);
+        if (d >= 1.0) {
+            continue;
+        }
+        // Depth unlike the centre's: another surface, left out.
+        let step = abs(dot(world_at(vec2<f32>(q) + 0.5, d) - p0, eye)) / (pixel * 4.0 + 1e-6);
+        let w = exp(-f32(i * i) / 8.0) * max(0.0, 1.0 - step);
+        sum += textureLoad(src, q, 0).r * w;
+        weights += w;
+    }
+    return vec4<f32>(select(textureLoad(src, px, 0).r, sum / weights, weights > 1e-4));
+}
+
+@fragment
+fn fs_blur_x(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return blur(frag.xy, vec2<i32>(1, 0));
+}
+
+@fragment
+fn fs_blur_y(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return blur(frag.xy, vec2<i32>(0, 1));
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
@@ -514,7 +811,34 @@ struct Uniforms {
     opts: [u32; 4],
     grid: [f32; 4],
     bg: [f32; 4],
+    eye: [f32; 4],
+    shadow_proj: [[f32; 4]; 4],
+    key: [f32; 4],
+    floor: [f32; 4],
 }
+
+/// `P` in the ambient occlusion shader.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniforms {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    forward: [f32; 4],
+    eye: [f32; 4],
+    size: [f32; 4],
+}
+
+/// Toward the studio's key light, in document coordinates: from above, in front and to the right,
+/// where the shaded view has always had its key light.
+const KEY_DIR: Vec3 = Vec3::new(0.35, -0.45, 0.82);
+/// Side of the key light's shadow map in texels, at most; the GPU's limit if lower.
+const SHADOW_SIZE: u32 = 4096;
+const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const OCCLUSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Ambient occlusion reaches this many pixels from a point, at this strength.
+const OCCLUSION_RADIUS_PX: f32 = 22.0;
+const OCCLUSION_STRENGTH: f32 = 1.25;
 
 /// The square ground grid on z = 0 around the origin, sized to the scene: steps of 1, 2, 2.5 or
 /// 5 times a power of ten (25, 50, 75 … mm for a part a few hundred millimetres across), ten
@@ -566,6 +890,8 @@ struct GpuInstance {
     /// 1-based instance id, the faces of the instances before it, the palette colour (RGBA8,
     /// 0 when the object has colours of its own), padding.
     ids: [u32; 4],
+    /// The appearance's specular colour and shininess (RGBA8), 0 for FreeCAD's default finish.
+    finish: u32,
 }
 
 /// How an instance's triangles are drawn; also the order of the draws.
@@ -590,6 +916,80 @@ struct Targets {
     id_tex: wgpu::Texture,
     id_view: wgpu::TextureView,
     id_depth_view: wgpu::TextureView,
+    /// The studio light's normal pass, single-sample: normals and depth.
+    normal_view: wgpu::TextureView,
+    normal_depth_view: wgpu::TextureView,
+    /// Ambient occlusion as computed, blurred along x, then along y (what the faces read).
+    occlusion_views: [wgpu::TextureView; 3],
+    /// Group 1 of the occlusion pass and of the two blur passes.
+    post_binds: [wgpu::BindGroup; 3],
+    /// Group 2 of the lit draws: the shadow map, its sampler, the blurred occlusion.
+    light_bind: wgpu::BindGroup,
+}
+
+/// What the studio light draws with besides the view's own pipelines.
+struct Studio {
+    /// Indexed by `Sides`, like the faces.
+    normal_pipelines: [wgpu::RenderPipeline; 3],
+    floor_pipeline: wgpu::RenderPipeline,
+    floor_normal_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_size: u32,
+    light_layout: wgpu::BindGroupLayout,
+    /// Occlusion, blur along x, blur along y.
+    post_pipelines: [wgpu::RenderPipeline; 3],
+    post_texture_layout: wgpu::BindGroupLayout,
+    post_ubuf: wgpu::Buffer,
+    post_bind: wgpu::BindGroup,
+}
+
+/// Where the key light's shadow map and the floor lie for the meshes that are here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StudioLight {
+    /// Document coordinates to the shadow map's clip space.
+    shadow_proj: Mat4,
+    /// One texel of the map, in mm.
+    texel: f32,
+    /// Centre x, y, height and radius of the floor: under the scene, as far out as its shadows.
+    floor: [f32; 4],
+}
+
+impl StudioLight {
+    /// For a scene within `lo`..`hi`, lit from `key` (toward the light), on a map `size` texels
+    /// across. The map covers the scene and where its shadows fall on the floor.
+    fn around(lo: Vec3, hi: Vec3, key: Vec3, size: u32) -> StudioLight {
+        let key = key.normalize();
+        let floor_z = lo.z;
+        let corners: Vec<Vec3> = (0..8)
+            .map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
+            .collect();
+        // Each corner's shadow on the floor, along the light.
+        let on_floor: Vec<Vec3> = corners.iter().map(|&c| c - key * ((c.z - floor_z) / key.z.max(0.05))).collect();
+        let centre = (lo + hi) * 0.5;
+        let mut radius = corners.iter().chain(&on_floor).map(|p| (p.truncate() - centre.truncate()).length()).fold(0.0f32, f32::max);
+        radius = (radius * 1.3).max((hi - lo).length() * 0.5).max(1e-3);
+        let up = if key.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+        let reach = (hi - lo).length() + radius;
+        let view = look_at_rh(centre + key * reach, centre, up);
+        // The floor's disc as well as the scene, so a shadow is never cut at the map's edge.
+        let disc = (0..16).map(|k| {
+            let a = k as f32 / 16.0 * std::f32::consts::TAU;
+            Vec3::new(centre.x + radius * a.cos(), centre.y + radius * a.sin(), floor_z)
+        });
+        let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in corners.iter().copied().chain(disc) {
+            let q = view.transform_point3(p);
+            a = a.min(q);
+            b = b.max(q);
+        }
+        let pad = (b - a).max_element() * 0.01 + 1e-3;
+        // Looking down -z: the nearest point has the largest z.
+        let proj = orthographic_rh(a.x - pad, b.x + pad, a.y - pad, b.y + pad, -b.z - pad, -a.z + pad);
+        let texel = ((b.x - a.x).max(b.y - a.y) + 2.0 * pad) / size.max(1) as f32;
+        StudioLight { shadow_proj: proj * view, texel, floor: [centre.x, centre.y, floor_z, radius] }
+    }
 }
 
 /// One batch of meshes on the GPU: their vertices, indices and edge points, and the bindings
@@ -653,6 +1053,13 @@ struct GpuScene {
     runs: Vec<Run>,
     /// The visible boxes, in the instance buffer after the runs.
     box_range: Range<u32>,
+    /// Every instance whose mesh is here, in view or not, for the shadow map; runs by mesh.
+    shadow_inst_buf: Option<wgpu::Buffer>,
+    shadow_runs: Vec<Run>,
+    /// Meshes arrived since the shadow map was drawn.
+    shadow_dirty: bool,
+    /// `None` until a mesh is here.
+    light: Option<StudioLight>,
 }
 
 /// What the last `set_scene` and `render` cost.
@@ -814,6 +1221,7 @@ pub struct Renderer {
     clouds: HashMap<u64, GpuCloud>,
     background_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    studio: Studio,
     /// A unit cube, `[0, 1]³`, for the boxes.
     cube: wgpu::Buffer,
     /// Samples per pixel of the colour pass: `MSAA`, or 1 where the GPU lacks it.
@@ -847,6 +1255,11 @@ pub struct Frame {
     pub grid: Option<GroundGrid>,
     pub clouds: Vec<CloudDraw>,
     pub scan_display: ScanDisplay,
+    /// Shadows, ambient occlusion and materials; off, the plain shading.
+    pub studio: bool,
+    /// The camera's position, and whether the view is orthographic.
+    pub eye: Vec3,
+    pub ortho: bool,
 }
 
 impl Renderer {
@@ -895,11 +1308,38 @@ impl Renderer {
             bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
+        // The studio light's group 2: the shadow map, its comparison sampler, the occlusion.
+        let fragment_texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vibecad studio light"),
+            entries: &[
+                fragment_texture(0, wgpu::TextureSampleType::Depth),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                fragment_texture(2, unfiltered),
+            ],
+        });
+        // Group 1 is the scans'; the lit draws leave it empty.
+        let lit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vibecad lit layout"),
+            bind_group_layouts: &[Some(&bind_layout), None, Some(&light_layout)],
+            immediate_size: 0,
+        });
         let samples = msaa_samples(rs);
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Uint32];
         let inst_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
-            7 => Float32x3, 8 => Float32x3, 9 => Float32x3, 10 => Uint32x4
+            7 => Float32x3, 8 => Float32x3, 9 => Float32x3, 10 => Uint32x4, 11 => Uint32
         ];
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuInstance>() as u64,
@@ -931,7 +1371,7 @@ impl Renderer {
         let pipeline = |d: PipelineDesc| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(d.label),
-                layout: Some(&layout),
+                layout: Some(d.layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some(d.vs), compilation_options: Default::default(), buffers: d.buffers },
                 primitive: d.primitive,
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -968,6 +1408,7 @@ impl Renderer {
             let (label, s) = (["faces, both sides", "faces, front", "faces, front, mirrored"][k], sides[k]);
             pipeline(PipelineDesc {
                 label,
+                layout: &lit_layout,
                 vs: "vs_face",
                 fs: "fs_face",
                 buffers: &face_buffers,
@@ -983,6 +1424,7 @@ impl Renderer {
             let (label, s) = (["ids, both sides", "ids, front", "ids, front, mirrored"][k], sides[k]);
             pipeline(PipelineDesc {
                 label,
+                layout: &layout,
                 vs: "vs_face",
                 fs: "fs_id",
                 buffers: &face_buffers,
@@ -996,6 +1438,7 @@ impl Renderer {
         });
         // Edges blend and do not write depth, so the soft rim of one never cuts another.
         let edge_pipeline = pipeline(PipelineDesc {
+            layout: &layout,
             label: "edges",
             vs: "vs_edge",
             fs: "fs_edge",
@@ -1010,6 +1453,7 @@ impl Renderer {
         // Boxes blend over what is already drawn and write no depth, so the meshes that arrived
         // stay solid and a box never hides another.
         let box_pipeline = pipeline(PipelineDesc {
+            layout: &layout,
             label: "boxes",
             vs: "vs_box",
             fs: "fs_box",
@@ -1024,6 +1468,7 @@ impl Renderer {
         });
         // Background and grid read no vertex buffers: their corners come from the vertex index.
         let background_pipeline = pipeline(PipelineDesc {
+            layout: &layout,
             label: "background",
             vs: "vs_bg",
             fs: "fs_bg",
@@ -1038,6 +1483,7 @@ impl Renderer {
         // The grid blends over the faces and writes no depth; pushed back further than the faces,
         // a face lying on z = 0 (the bottom of a part) covers it instead of flickering with it.
         let grid_pipeline = pipeline(PipelineDesc {
+            layout: &layout,
             label: "ground grid",
             vs: "vs_grid",
             fs: "fs_grid",
@@ -1048,6 +1494,147 @@ impl Renderer {
             compare: wgpu::CompareFunction::Less,
             depth_write: false,
             samples,
+        });
+
+        // The studio light. Its floor blends its shadows over the background like the grid, and
+        // lies under the faces the same way.
+        let floor_pipeline = pipeline(PipelineDesc {
+            layout: &lit_layout,
+            label: "studio floor",
+            vs: "vs_floor",
+            fs: "fs_floor",
+            buffers: &[],
+            targets: &edge_target,
+            primitive: triangles((None, wgpu::FrontFace::Ccw)),
+            bias: wgpu::DepthBiasState { constant: 8, slope_scale: 3.0, clamp: 0.0 },
+            compare: wgpu::CompareFunction::Less,
+            depth_write: false,
+            samples,
+        });
+        // The normal pass: single-sample, the faces' normals and their depth, which the
+        // occlusion reads; the floor in it too, so the parts darken the floor they stand on.
+        let normal_target = [Some(wgpu::ColorTargetState { format: NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+        let normal_pipelines = std::array::from_fn(|k| {
+            let (label, s) = (["normals, both sides", "normals, front", "normals, front, mirrored"][k], sides[k]);
+            pipeline(PipelineDesc {
+                label,
+                layout: &layout,
+                vs: "vs_face",
+                fs: "fs_normal",
+                buffers: &face_buffers,
+                targets: &normal_target,
+                primitive: triangles(s),
+                bias: face_bias,
+                compare: wgpu::CompareFunction::Less,
+                depth_write: true,
+                samples: 1,
+            })
+        });
+        let floor_normal_pipeline = pipeline(PipelineDesc {
+            layout: &layout,
+            label: "studio floor normals",
+            vs: "vs_floor",
+            fs: "fs_floor_normal",
+            buffers: &[],
+            targets: &normal_target,
+            primitive: triangles((None, wgpu::FrontFace::Ccw)),
+            bias: wgpu::DepthBiasState { constant: 8, slope_scale: 3.0, clamp: 0.0 },
+            compare: wgpu::CompareFunction::Less,
+            depth_write: true,
+            samples: 1,
+        });
+        // The key light's shadow map: depth only, both sides of every face, pushed back by the
+        // slope so lit faces do not shadow themselves.
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow map"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &face_buffers },
+            primitive: triangles((None, wgpu::FrontFace::Ccw)),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.5, clamp: 0.0 },
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_size = SHADOW_SIZE.min(device.limits().max_texture_dimension_2d);
+        let shadow_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("vibecad shadow map"),
+                size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHADOW_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        // Linear filtering compares four texels at once: softer edges for the same taps.
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vibecad shadow sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        // Ambient occlusion: its own shader, uniforms and textures.
+        let post_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vibecad occlusion shader"),
+            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
+        });
+        let post_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vibecad occlusion uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let post_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vibecad occlusion textures"),
+            entries: &[fragment_texture(0, wgpu::TextureSampleType::Depth), fragment_texture(1, unfiltered)],
+        });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vibecad occlusion layout"),
+            bind_group_layouts: &[Some(&post_uniform_layout), Some(&post_texture_layout)],
+            immediate_size: 0,
+        });
+        let post_pipeline = |label, fs| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&post_layout),
+                vertex: wgpu::VertexState { module: &post_module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: triangles((None, wgpu::FrontFace::Ccw)),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: OCCLUSION_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let post_pipelines = [post_pipeline("occlusion", "fs_occlusion"), post_pipeline("occlusion blur x", "fs_blur_x"), post_pipeline("occlusion blur y", "fs_blur_y")];
+        let post_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vibecad occlusion uniforms"),
+            size: std::mem::size_of::<PostUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibecad occlusion uniforms"),
+            layout: &post_uniform_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: post_ubuf.as_entire_binding() }],
         });
         // Scans: group 0 as for everything else, group 1 the points of one buffer group, their
         // scan's placement and this frame's widths.
@@ -1145,6 +1732,20 @@ impl Renderer {
             clouds: HashMap::new(),
             background_pipeline,
             grid_pipeline,
+            studio: Studio {
+                normal_pipelines,
+                floor_pipeline,
+                floor_normal_pipeline,
+                shadow_pipeline,
+                shadow_view,
+                shadow_sampler,
+                shadow_size,
+                light_layout,
+                post_pipelines,
+                post_texture_layout,
+                post_ubuf,
+                post_bind,
+            },
             cube,
             samples,
             bind_layout,
@@ -1200,7 +1801,7 @@ impl Renderer {
                 let (a, b) = scene.meshes[inst.mesh as usize].local_box?;
                 let m = inst.matrix * Mat4::from_translation(a) * Mat4::from_scale(b - a);
                 let own = inst.colors.first().copied().unwrap_or(DEFAULT_COLOR);
-                let gpu = gpu_instance(m, [i as u32 + 1, 0, palette_color(inst), u32::from_le_bytes(own)]);
+                let gpu = gpu_instance(m, [i as u32 + 1, 0, palette_color(inst), u32::from_le_bytes(own)], 0);
                 Some(BoxItem { lo, hi, gpu })
             })
             .collect();
@@ -1219,6 +1820,10 @@ impl Renderer {
             visible: Vec::with_capacity(scene.instances.len()),
             runs: Vec::new(),
             box_range: 0..0,
+            shadow_inst_buf: None,
+            shadow_runs: Vec::new(),
+            shadow_dirty: false,
+            light: None,
         });
         self.stats.upload_ms = started.elapsed().as_secs_f64() * 1e3;
         Ok(())
@@ -1302,10 +1907,12 @@ impl Renderer {
                 (true, false) => Sides::Front,
                 (true, true) => Sides::FrontMirrored,
             };
-            let gpu = gpu_instance(inst.matrix, [i + 1, face_base, palette_color(inst), 0]);
+            let gpu = gpu_instance(inst.matrix, [i + 1, face_base, palette_color(inst), 0], finish_word(inst));
             s.items.push(Item { lo, hi, mesh: inst.mesh, chunk, sides, gpu });
         }
         s.items.sort_by_key(|it| (it.sides, it.chunk, it.mesh));
+        s.shadow_dirty = true;
+        s.light = scene.bbox.map(|(lo, hi)| StudioLight::around(lo, hi, KEY_DIR, self.studio.shadow_size));
         // Wait for the copies, so the time below is the whole upload.
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         self.stats.upload_ms += started.elapsed().as_secs_f64() * 1e3;
@@ -1631,6 +2238,32 @@ impl Renderer {
         let depth_view = view(tex("vibecad depth", DEPTH_FORMAT, TU::RENDER_ATTACHMENT, n));
         let id_tex = tex("vibecad ids", ID_FORMAT, TU::RENDER_ATTACHMENT | TU::COPY_SRC, 1);
         let id_depth_view = view(tex("vibecad id depth", DEPTH_FORMAT, TU::RENDER_ATTACHMENT, 1));
+        let sampled = TU::RENDER_ATTACHMENT | TU::TEXTURE_BINDING;
+        let normal_view = view(tex("vibecad normals", NORMAL_FORMAT, sampled, 1));
+        let normal_depth_view = view(tex("vibecad normal depth", DEPTH_FORMAT, sampled, 1));
+        let occlusion_views = ["vibecad occlusion", "vibecad occlusion blur x", "vibecad occlusion blur y"].map(|l| view(tex(l, OCCLUSION_FORMAT, sampled, 1)));
+        let st = &self.studio;
+        let post_bind = |src: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vibecad occlusion textures"),
+                layout: &st.post_texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&normal_depth_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                ],
+            })
+        };
+        // The occlusion pass reads the normals; each blur the pass before it.
+        let post_binds = [post_bind(&normal_view), post_bind(&occlusion_views[0]), post_bind(&occlusion_views[1])];
+        let light_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibecad studio light"),
+            layout: &st.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&st.shadow_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&st.shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&occlusion_views[2]) },
+            ],
+        });
         let color_view = color.create_view(&Default::default());
         let mut r = self.egui_renderer.write();
         match self.texture_id {
@@ -1647,7 +2280,125 @@ impl Renderer {
             id_view: id_tex.create_view(&Default::default()),
             id_tex,
             id_depth_view,
+            normal_view,
+            normal_depth_view,
+            occlusion_views,
+            post_binds,
+            light_bind,
         });
+    }
+
+    /// Draw the key light's shadow map anew when meshes arrived since: every instance whose
+    /// mesh is here, wherever the camera looks.
+    fn draw_shadow_map(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let Some(s) = self.scene.as_mut() else { return };
+        if !s.shadow_dirty {
+            return;
+        }
+        s.shadow_dirty = false;
+        let mut all: Vec<GpuInstance> = Vec::with_capacity(s.items.len());
+        s.shadow_runs.clear();
+        for it in &s.items {
+            let n = all.len() as u32;
+            match s.shadow_runs.last_mut() {
+                Some(r) if r.mesh == it.mesh && r.chunk == it.chunk => r.instances.end = n + 1,
+                _ => s.shadow_runs.push(Run { chunk: it.chunk, mesh: it.mesh, sides: Sides::Both, instances: n..n + 1 }),
+            }
+            all.push(it.gpu);
+        }
+        let bytes = std::mem::size_of_val(all.as_slice()) as u64;
+        if bytes == 0 {
+            return;
+        }
+        if s.shadow_inst_buf.as_ref().is_none_or(|b| b.size() < bytes) {
+            s.shadow_inst_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vibecad shadow instances"),
+                size: bytes.next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let Some(buf) = s.shadow_inst_buf.as_ref() else { return };
+        self.queue.write_buffer(buf, 0, bytemuck::cast_slice(&all));
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vibecad shadow map"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.studio.shadow_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.studio.shadow_pipeline);
+        pass.set_vertex_buffer(1, buf.slice(..));
+        let mut chunk = None;
+        for r in &s.shadow_runs {
+            let Some(m) = &s.meshes[r.mesh as usize] else { continue };
+            if m.indices.is_empty() {
+                continue;
+            }
+            if chunk != Some(r.chunk) {
+                let c = &s.chunks[r.chunk as usize];
+                pass.set_bind_group(0, &c.bind, &[]);
+                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                pass.set_index_buffer(c.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                chunk = Some(r.chunk);
+            }
+            pass.draw_indexed(m.indices.clone(), m.base_vertex, r.instances.clone());
+        }
+    }
+
+    /// The studio light's passes before the frame: the normal pass, then ambient occlusion and
+    /// its blur. `floor`: draw the floor into the normal pass too.
+    fn draw_occlusion(&self, enc: &mut wgpu::CommandEncoder, floor: bool) {
+        let (Some(t), Some(s)) = (self.targets.as_ref(), self.scene.as_ref()) else { return };
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vibecad normals"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.normal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.normal_depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            draw_faces(&mut pass, s, &self.studio.normal_pipelines);
+            if floor {
+                pass.set_pipeline(&self.studio.floor_normal_pipeline);
+                pass.set_bind_group(0, &self.base_bind, &[]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        for (k, out) in t.occlusion_views.iter().enumerate() {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vibecad occlusion"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.studio.post_pipelines[k]);
+            pass.set_bind_group(0, &self.studio.post_bind, &[]);
+            pass.set_bind_group(1, &t.post_binds[k], &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// Keep the instances whose box is in view, packed into the instance buffer in runs.
@@ -1695,18 +2446,38 @@ impl Renderer {
         self.cull(f.view_proj);
         self.upload_clouds();
         self.prepare_clouds(f, size);
-        let t = self.targets.as_ref().unwrap();
+        // The studio light needs meshes to light; until one is here the plain shading draws.
+        let light = self.scene.as_ref().and_then(|s| s.light).filter(|_| f.studio);
+        // The floor is seen from above only: from below its shadows would hang in the air.
+        let floor = light.filter(|l| if f.ortho { f.forward.z < -1e-3 } else { f.eye.z > l.floor[2] });
         let u = Uniforms {
             view_proj: f.view_proj.to_cols_array_2d(),
             light: [f.forward.x, f.forward.y, f.forward.z, 0.0],
             sel: [f.selected_face, f.selected_instance, 0, 0],
             view: [size.0 as f32, size.1 as f32, f.edge_width.clamp(0.5, 8.0), 0.0],
-            opts: [0, f.palette as u32, 0, 0],
+            opts: [0, f.palette as u32, light.is_some() as u32, 0],
             grid: f.grid.map_or([0.0; 4], |g| [g.half, g.major, g.minor, 1.0]),
             bg: [f.background[0] as f32, f.background[1] as f32, f.background[2] as f32, 1.0],
+            eye: [f.eye.x, f.eye.y, f.eye.z, if f.ortho { 0.0 } else { 1.0 }],
+            shadow_proj: light.map_or(Mat4::IDENTITY, |l| l.shadow_proj).to_cols_array_2d(),
+            key: { let k = KEY_DIR.normalize(); [k.x, k.y, k.z, light.map_or(0.0, |l| l.texel)] },
+            floor: light.map_or([0.0; 4], |l| l.floor),
         };
         self.queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if light.is_some() {
+            let post = PostUniforms {
+                view_proj: f.view_proj.to_cols_array_2d(),
+                inv_view_proj: f.view_proj.inverse().to_cols_array_2d(),
+                forward: [f.forward.x, f.forward.y, f.forward.z, 0.0],
+                eye: u.eye,
+                size: [size.0 as f32, size.1 as f32, OCCLUSION_RADIUS_PX, OCCLUSION_STRENGTH],
+            };
+            self.queue.write_buffer(&self.studio.post_ubuf, 0, bytemuck::bytes_of(&post));
+            self.draw_shadow_map(&mut enc);
+            self.draw_occlusion(&mut enc, floor.is_some());
+        }
+        let t = self.targets.as_ref().unwrap();
         {
             let [r, g, b] = f.background;
             let clear = wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 });
@@ -1742,9 +2513,16 @@ impl Renderer {
             pass.set_bind_group(0, &self.base_bind, &[]);
             pass.draw(0..3, 0..1);
             if let Some(s) = self.scene.as_ref() {
+                pass.set_bind_group(2, &t.light_bind, &[]);
                 draw_faces(&mut pass, s, &self.face_pipelines);
             }
             self.draw_clouds(&mut pass, f);
+            if floor.is_some() {
+                pass.set_pipeline(&self.studio.floor_pipeline);
+                pass.set_bind_group(0, &self.base_bind, &[]);
+                pass.set_bind_group(2, &t.light_bind, &[]);
+                pass.draw(0..6, 0..1);
+            }
             if f.grid.is_some() && (self.scene.is_some() || !f.clouds.is_empty()) {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.base_bind, &[]);
@@ -1902,6 +2680,7 @@ impl Renderer {
 /// Everything the colour and id passes share and that wgpu wants in one struct.
 struct PipelineDesc<'a> {
     label: &'a str,
+    layout: &'a wgpu::PipelineLayout,
     vs: &'a str,
     fs: &'a str,
     buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
@@ -1968,11 +2747,21 @@ fn bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, ubuf: &wgpu::Buf
     })
 }
 
-/// The instance record for a placement: model matrix, normal matrix, ids.
-fn gpu_instance(model: Mat4, ids: [u32; 4]) -> GpuInstance {
+/// The instance record for a placement: model matrix, normal matrix, ids, finish.
+fn gpu_instance(model: Mat4, ids: [u32; 4], finish: u32) -> GpuInstance {
     let n = Mat3::from_mat4(model);
     let normal = if n.determinant().abs() > 1e-20 { n.inverse().transpose() } else { n };
-    GpuInstance { model: model.to_cols_array_2d(), normal: normal.to_cols_array_2d(), ids }
+    GpuInstance { model: model.to_cols_array_2d(), normal: normal.to_cols_array_2d(), ids, finish }
+}
+
+/// The finish an instance is drawn with (RGBA8: specular colour, shininess), 0 for plastic: an
+/// object with FreeCAD's default look, which may get a palette colour, has no finish of its own.
+fn finish_word(inst: &InstanceInfo) -> u32 {
+    match inst.finish {
+        // A zero word means plastic; a black finish with no shininess is near enough to it.
+        Some(f) if palette_color(inst) == 0 => u32::from_le_bytes(f),
+        _ => 0,
+    }
 }
 
 /// `[0, 1]³` as 12 triangles, counter-clockwise from outside: position, normal.
@@ -2042,6 +2831,7 @@ fn palette_color(inst: &InstanceInfo) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec2;
 
     #[test]
     fn unit_cube_faces_outward_counter_clockwise() {
@@ -2077,9 +2867,38 @@ mod tests {
 
     #[test]
     fn shader_compiles() {
-        let module = naga::front::wgsl::parse_str(SHADER).expect("WGSL parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .expect("WGSL validates");
+        for src in [SHADER, POST_SHADER] {
+            let module = naga::front::wgsl::parse_str(src).expect("WGSL parses");
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .expect("WGSL validates");
+        }
+    }
+
+    #[test]
+    fn shadow_map_holds_the_scene_and_its_shadows() {
+        let (lo, hi) = (Vec3::new(-20.0, 10.0, 5.0), Vec3::new(180.0, 60.0, 245.0));
+        let l = StudioLight::around(lo, hi, KEY_DIR, 4096);
+        let key = KEY_DIR.normalize();
+        let inside = |p: Vec3| {
+            let c = l.shadow_proj * p.extend(1.0);
+            let q = c.truncate() / c.w;
+            q.x.abs() <= 1.0 && q.y.abs() <= 1.0 && (0.0..=1.0).contains(&q.z)
+        };
+        for i in 0..8 {
+            let c = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+            assert!(inside(c), "corner {c}");
+            // where the corner's shadow falls on the floor, and the floor itself
+            let shadow = c - key * ((c.z - lo.z) / key.z);
+            assert!(inside(shadow), "shadow {shadow}");
+            assert!((shadow.truncate() - Vec2::new(l.floor[0], l.floor[1])).length() < l.floor[3]);
+        }
+        // the floor lies under the scene; the nearer of two points along the light is lit
+        assert_eq!(l.floor[2], lo.z);
+        let top = Vec3::new(80.0, 35.0, 200.0);
+        let depth = |p: Vec3| (l.shadow_proj * p.extend(1.0)).z;
+        assert!(depth(top + key * 10.0) < depth(top));
+        // a texel is the map's width over its side: a quarter millimetre or so here
+        assert!(l.texel > 0.05 && l.texel < 0.5, "{}", l.texel);
     }
 }
