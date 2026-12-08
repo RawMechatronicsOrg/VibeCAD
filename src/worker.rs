@@ -11,7 +11,8 @@
 //! Attached (`vibecad --attach`, a view in a FreeCAD tab), the window starts no FreeCAD: the
 //! FreeCAD that started it connects to the port it announces and serves its own open document,
 //! greeting with the token it gave the window. That FreeCAD also sends events of its own (a
-//! frame with "event" and no id), such as "changed" after an edit made in it.
+//! frame with "event" and no id): "changed" after an edit made in it, and "input", the mouse
+//! and keys of the tab that shows this window's frames (see `Frames`).
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
@@ -65,14 +66,47 @@ pub enum Event {
     Ready { freecad: String },
     /// Something the worker tells unasked: "changed", the document was edited in FreeCAD.
     Notice(String),
+    /// The mouse and keys of the FreeCAD tab this window is drawn in: its "events".
+    Input(Value),
     /// Part of the answer to request `id`; its `Reply` follows.
     Stream { id: u64, part: Result<Part, String> },
     Reply(Reply),
     Died(String),
 }
 
+/// What goes to the worker: a request, or (attached) a frame of the view for FreeCAD's tab.
+enum Outgoing {
+    Request(u64, Value),
+    Frame(Value, Vec<u8>),
+}
+
+/// Sends the view's frames to the FreeCAD this window is a tab of, from any thread. A frame
+/// that finds two still on their way is dropped: the next one shows the view as it is then.
+#[derive(Clone)]
+pub struct Frames {
+    tx: Sender<Outgoing>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Frames {
+    /// One frame, `width` x `height` RGBA pixels, rows top first. False when it was dropped.
+    pub fn send(&self, width: usize, height: usize, rgba: Vec<u8>) -> bool {
+        if self.in_flight.load(Ordering::SeqCst) >= 2 {
+            return false;
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let header = json!({ "frame": true, "width": width, "height": height });
+        if self.tx.send(Outgoing::Frame(header, rgba)).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+}
+
 pub struct Worker {
-    tx: Sender<(u64, Value)>,
+    tx: Sender<Outgoing>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
     pub events: Receiver<Event>,
     next_id: u64,
     pub log: Arc<Mutex<VecDeque<String>>>,
@@ -101,7 +135,9 @@ impl Worker {
     }
 
     fn with_source(source: Source, repaint: impl Fn() + Send + Sync + 'static) -> Self {
-        let (tx, rx_req) = channel::<(u64, Value)>();
+        let (tx, rx_req) = channel::<Outgoing>();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight2 = in_flight.clone();
         let (tx_ev, events) = channel::<Event>();
         let log = Arc::new(Mutex::new(VecDeque::new()));
         let child = Arc::new(Mutex::new(None));
@@ -111,7 +147,7 @@ impl Worker {
             .name("freecad-worker".into())
             .spawn(move || {
                 let r = repaint.clone();
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run(source, rx_req, &tx_ev, &log2, &child2, &move || r())));
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run(source, rx_req, &in_flight2, &tx_ev, &log2, &child2, &move || r())));
                 let why = match outcome {
                     Ok(Ok(())) => "the worker stopped".to_string(),
                     Ok(Err(e)) => format!("{e:#}"),
@@ -125,7 +161,7 @@ impl Worker {
                 repaint();
             })
             .expect("spawn worker thread");
-        Worker { tx, events, next_id: 1, log, child }
+        Worker { tx, in_flight, events, next_id: 1, log, child }
     }
 
     /// Queue a request; the reply comes back as `Event::Reply` with the returned id.
@@ -134,8 +170,13 @@ impl Worker {
         self.next_id += 1;
         args["cmd"] = json!(cmd);
         args["id"] = json!(id);
-        let _ = self.tx.send((id, args));
+        let _ = self.tx.send(Outgoing::Request(id, args));
         id
+    }
+
+    /// Where the view's frames go, attached to a FreeCAD tab.
+    pub fn frames(&self) -> Frames {
+        Frames { tx: self.tx.clone(), in_flight: self.in_flight.clone() }
     }
 }
 
@@ -286,7 +327,8 @@ fn spawn_freecad(
 
 fn run(
     source: Source,
-    requests: Receiver<(u64, Value)>,
+    requests: Receiver<Outgoing>,
+    in_flight: &Arc<std::sync::atomic::AtomicUsize>,
     events: &Sender<Event>,
     log: &Arc<Mutex<VecDeque<String>>>,
     child_slot: &Arc<Mutex<Option<Child>>>,
@@ -352,11 +394,21 @@ fn run(
     let waiting = Arc::new(Mutex::new(VecDeque::<u64>::new()));
     let window_gone = Arc::new(AtomicBool::new(false));
     {
-        let (waiting, window_gone, mut out) = (waiting.clone(), window_gone.clone(), sock.try_clone()?);
+        let (waiting, window_gone, in_flight, mut out) = (waiting.clone(), window_gone.clone(), in_flight.clone(), sock.try_clone()?);
         std::thread::Builder::new().name("freecad-requests".into()).spawn(move || {
-            for (id, req) in requests {
-                waiting.lock().unwrap().push_back(id);
-                if send_frame(&mut out, &req).is_err() {
+            for out_going in requests {
+                let sent = match out_going {
+                    Outgoing::Request(id, req) => {
+                        waiting.lock().unwrap().push_back(id);
+                        send_frame(&mut out, &req, &[])
+                    }
+                    Outgoing::Frame(header, rgba) => {
+                        let sent = send_frame(&mut out, &header, &rgba);
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        sent
+                    }
+                };
+                if sent.is_err() {
                     return; // the worker is gone; the reader finds out by itself
                 }
             }
@@ -374,7 +426,8 @@ fn run(
         // Without its id a reply cannot be matched any more: give up on this worker.
         let header = serde_json::from_slice::<Value>(&raw).context("unreadable reply from the worker")?;
         if let Some(name) = header["event"].as_str() {
-            if events.send(Event::Notice(name.to_string())).is_err() {
+            let event = if name == "input" { Event::Input(header["events"].clone()) } else { Event::Notice(name.to_string()) };
+            if events.send(event).is_err() {
                 break;
             }
             repaint();
@@ -428,13 +481,14 @@ fn decode_part(header: &Value, payload: &[u8]) -> Result<Part, String> {
     decoded.map_err(|_| "decoding the scene panicked".to_string()).and_then(|r| r.map_err(|e| format!("{e:#}")))
 }
 
-fn send_frame(sock: &mut TcpStream, header: &Value) -> Result<()> {
+fn send_frame(sock: &mut TcpStream, header: &Value, payload: &[u8]) -> Result<()> {
     let h = serde_json::to_vec(header)?;
     let mut buf = Vec::with_capacity(h.len() + 8);
     buf.extend_from_slice(&(h.len() as u32).to_le_bytes());
     buf.extend_from_slice(&h);
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     sock.write_all(&buf)?;
+    sock.write_all(payload)?;
     Ok(())
 }
 

@@ -9,6 +9,7 @@ use glam::{Vec2, Vec3};
 use serde_json::{Value, json};
 
 use crate::agent::{self, Bridge, Call, FeedEntry, Status, ToolResult};
+use crate::attached;
 use crate::camera::{Camera, View};
 use crate::modelling::{self, Command, Op, Outcome, Pick};
 use crate::navigation::{Gesture, Held, Scheme};
@@ -262,41 +263,35 @@ pub struct App {
     update: update::Check,
     /// The scans of the document, read or being read.
     scans: scans::Scans,
-    /// Only the 3D view, of the document open in the FreeCAD this window is a tab of.
-    attached: bool,
+    /// Only the 3D view, of the document open in the FreeCAD this window draws a tab of.
+    attached: Option<attached::Tab>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, profile: Profile, s: Settings, problem: Option<String>) -> Self {
-        Self::with_worker(cc, start_worker(&cc.egui_ctx), false, open, profile, s, problem)
+        Self::with_worker(cc, start_worker(&cc.egui_ctx), None, open, profile, s, problem)
     }
 
     /// The view of a FreeCAD tab (`vibecad --attach`): the FreeCAD that started it gives a
     /// token in VIBECAD_TOKEN and reads one line of JSON from stdout, the address to connect
-    /// to and the window to take into its tab: {"addr", "window"}.
+    /// to: {"addr"}. It gets this view's frames there and sends back its tab's input.
     pub fn attached(cc: &eframe::CreationContext<'_>, profile: Profile, s: Settings) -> anyhow::Result<Self> {
-        use eframe::wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
         use std::io::Write as _;
         let token = std::env::var("VIBECAD_TOKEN").ok().filter(|t| t.len() >= 16);
         let token = token.ok_or_else(|| anyhow::anyhow!("--attach needs the token of the FreeCAD that starts it in VIBECAD_TOKEN"))?;
-        let window = match cc.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(h)) => json!(h.hwnd.get()),
-            Ok(RawWindowHandle::Xlib(h)) => json!(h.window),
-            Ok(RawWindowHandle::Xcb(h)) => json!(h.window.get()),
-            _ => Value::Null,
-        };
         let ctx = cc.egui_ctx.clone();
         let (worker, addr) = Worker::attach(token, move || ctx.request_repaint())?;
         let mut out = std::io::stdout().lock();
-        writeln!(out, "{}", json!({ "addr": addr.to_string(), "window": window }))?;
+        writeln!(out, "{}", json!({ "addr": addr.to_string() }))?;
         out.flush()?;
-        Ok(Self::with_worker(cc, worker, true, None, profile, s, None))
+        let tab = attached::Tab::new(worker.frames());
+        Ok(Self::with_worker(cc, worker, Some(tab), None, profile, s, None))
     }
 
     fn with_worker(
         cc: &eframe::CreationContext<'_>,
         worker: Worker,
-        attached: bool,
+        attached: Option<attached::Tab>,
         open: Option<PathBuf>,
         profile: Profile,
         s: Settings,
@@ -304,6 +299,7 @@ impl App {
     ) -> Self {
         let rs = cc.wgpu_render_state.as_ref().expect("VibeCAD needs the wgpu renderer");
         let ctx = cc.egui_ctx.clone();
+        let in_freecad = attached.is_some();
         App {
             worker,
             attached,
@@ -338,7 +334,7 @@ impl App {
             last_load: None,
             bridge: if SelfTest::from_env().is_some() {
                 Err("off in the self-test".into()) // it would take the user's window's agent.json
-            } else if attached {
+            } else if in_freecad {
                 Err("off in a FreeCAD tab: the agent works through FreeCAD's own bridge".into())
             } else {
                 let c = cc.egui_ctx.clone();
@@ -363,7 +359,7 @@ impl App {
             validation: validation::Validation::new(s.show_check),
             sketch: None,
             scans: scans::Scans::new(s.scan_display),
-            update: if SelfTest::from_env().is_some() || attached {
+            update: if SelfTest::from_env().is_some() || in_freecad {
                 update::Check::default()
             } else {
                 let c = cc.egui_ctx.clone();
@@ -663,13 +659,18 @@ impl App {
     // ---- worker replies ----------------------------------------------------------------
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.worker.events.try_recv() {
+        loop {
+            let ev = match self.attached.as_mut() {
+                Some(tab) => tab.next_event(&self.worker.events),
+                None => self.worker.events.try_recv().ok(),
+            };
+            let Some(ev) = ev else { break };
             // New content changes the size of the floating panels; they settle one frame later.
             ctx.request_repaint();
             match ev {
                 Event::Ready { freecad } => {
                     self.freecad = Some(freecad);
-                    if self.attached {
+                    if self.attached.is_some() {
                         self.opened_at = Some(Instant::now());
                         self.request("attach", json!({}), Pending::Attach);
                     } else if let Some(p) = self.open_on_ready.take() {
@@ -683,10 +684,14 @@ impl App {
                     }
                 }
                 Event::Notice(_) => {}
-                Event::Died(e) if self.attached => {
-                    // The FreeCAD this view belongs to went away, or closed the tab.
+                // A FreeCAD tab's input goes to egui before the pass (`attached::Tab::pull`).
+                Event::Input(_) => {}
+                Event::Died(e) if self.attached.is_some() => {
+                    // The FreeCAD this view belongs to went away, or closed the tab. Nothing is
+                    // left to show, and a window that may never be painted again cannot be
+                    // trusted to close itself.
                     eprintln!("vibecad --attach: {e}");
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    std::process::exit(0);
                 }
                 Event::Died(e) => {
                     let why = format!("FreeCAD stopped: {e}");
@@ -2956,7 +2961,10 @@ impl App {
 
 impl eframe::App for App {
     /// The self-test's keys and pointer, given to egui as the window's own input.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(tab) = self.attached.as_mut() {
+            tab.pull(ctx, &self.worker.events, raw);
+        }
         if let Some(t) = self.selftest.as_mut() {
             if t.inject.focus {
                 raw.focused = true;
@@ -2979,11 +2987,14 @@ impl eframe::App for App {
         }
         self.handle_events(&ctx);
         self.poll_scans();
-        if self.attached {
+        if self.attached.is_some() {
             egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
             self.attached_status(&ctx);
             if self.busy() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if let Some(tab) = self.attached.as_mut() {
+                tab.after_pass(&ctx);
             }
             return;
         }

@@ -15,6 +15,7 @@
 
 mod agent;
 mod app;
+mod attached;
 mod camera;
 mod cloud;
 mod mcp;
@@ -42,7 +43,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // `vibecad --attach`: only the 3D view, of the document open in the FreeCAD that started it
-    // (see `Worker::attach`), to be embedded in a tab of FreeCAD's window.
+    // (see `Worker::attach`), drawn for a tab of FreeCAD's window (see `attached`).
     let attach = std::env::args_os().nth(1).is_some_and(|a| a == "--attach");
     let open = if attach { None } else { std::env::args_os().nth(1).map(std::path::PathBuf::from) };
     // The self-test starts from the defaults and leaves the user's settings alone; a view in
@@ -69,13 +70,19 @@ fn main() -> eframe::Result {
             d
         });
     }
+    if attach {
+        // Nobody sees the window: waiting for its display would only slow the frames FreeCAD gets.
+        wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
         viewport: if attach {
-            // FreeCAD takes the window into its tab: no frame, no taskbar button of its own.
+            // FreeCAD shows the window's frames in its tab: the window itself waits off the
+            // screen, with no frame and no taskbar button.
             eframe::egui::ViewportBuilder::default()
                 .with_inner_size([800.0, 600.0])
+                .with_position(attached::OFF_SCREEN)
                 .with_decorations(false)
                 .with_taskbar(false)
                 .with_title("VibeCAD view")

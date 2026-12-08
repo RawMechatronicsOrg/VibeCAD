@@ -2,12 +2,18 @@
 
 `vibecad --attach` is the VibeCAD window with nothing but its 3D view, and no FreeCAD of its
 own. FreeCAD starts it with a random token in VIBECAD_TOKEN and reads the first line it
-prints: the address it listens on and its window, {"addr", "window"}. FreeCAD connects, greets
-with the token as the headless worker does, and serves the view's requests with the document's
-GuiWorker (see core.py), on Qt's main thread: the tree, the scene and what picking reads. The
-view only reads; the document is edited in FreeCAD, and after each edit FreeCAD tells the view
+prints: the address it listens on, {"addr"}. FreeCAD connects, greets with the token as the
+headless worker does, and serves the view's requests with the document's GuiWorker (see
+core.py), on Qt's main thread: the tree, the scene and what picking reads. The view only reads;
+the document is edited in FreeCAD, and after each edit FreeCAD tells the view
 {"event": "changed"}, and it asks for the scene again (shapes it already has come from the
-worker's mesh cache). The window is taken into an MDI tab with createWindowContainer.
+worker's mesh cache).
+
+The view's window never shows: it sends its frames, {"frame": true, "width", "height"} and RGBA
+pixels, and a widget in an MDI tab draws them and sends back its mouse, keys and size,
+{"event": "input", "events": [...]}. A window of the other process inside FreeCAD's
+(createWindowContainer) would join the two processes' input queues, and then a moment's wait in
+either could freeze both.
 """
 import collections
 import json
@@ -36,15 +42,29 @@ SETTLE_MS = 250
 ANNOUNCE_SECONDS = 60
 LOG_LINES = 40
 
+# Qt's keys by egui's names for them (egui::Key::from_name); letters and digits are added below.
+_KEYS = {
+    "Escape": "Escape", "Return": "Enter", "Enter": "Enter", "Tab": "Tab", "Backspace": "Backspace",
+    "Insert": "Insert", "Delete": "Delete", "Home": "Home", "End": "End", "PageUp": "PageUp",
+    "PageDown": "PageDown", "Space": "Space", "Left": "ArrowLeft", "Right": "ArrowRight", "Up": "ArrowUp",
+    "Down": "ArrowDown", "Minus": "Minus", "Plus": "Plus", "Equal": "Equals", "Period": "Period",
+    "Comma": "Comma", "Slash": "Slash", "Backslash": "Backslash", "Semicolon": "Semicolon",
+}
+_KEYS.update({c: c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"})
+_KEYS.update({"F%d" % i: "F%d" % i for i in range(1, 21)})
+_KEYS = {getattr(QtCore.Qt.Key, "Key_" + q).value: e for q, e in _KEYS.items()}
+_BUTTONS = {QtCore.Qt.MouseButton.LeftButton: 0, QtCore.Qt.MouseButton.RightButton: 1,
+            QtCore.Qt.MouseButton.MiddleButton: 2}
+
 _views = {}  # document name -> View
 
 
 def executable():
-    """vibecad.exe: the "Executable" setting, VIBECAD_EXE, the build in the repository the
-    addon is linked from, else one on PATH; None when there is none."""
+    """vibecad.exe: VIBECAD_EXE (for one FreeCAD run), the "Executable" setting, the build in
+    the repository the addon is linked from, else one on PATH; None when there is none."""
     exe = "vibecad.exe" if sys.platform == "win32" else "vibecad"
-    for p in (FreeCAD.ParamGet(PARAMS).GetString("Executable", ""),
-              os.environ.get("VIBECAD_EXE", ""),
+    for p in (os.environ.get("VIBECAD_EXE", ""),
+              FreeCAD.ParamGet(PARAMS).GetString("Executable", ""),
               os.path.join(os.path.dirname(os.path.dirname(HERE)), "target", "release", exe)):
         if p and os.path.isfile(p):
             return p
@@ -126,6 +146,109 @@ class _GuiObserver:
             self.view.changed()
 
 
+def _mods(event):
+    m = event.modifiers()
+    return ((1 if m & QtCore.Qt.KeyboardModifier.AltModifier else 0)
+            | (2 if m & QtCore.Qt.KeyboardModifier.ControlModifier else 0)
+            | (4 if m & QtCore.Qt.KeyboardModifier.ShiftModifier else 0))
+
+
+class _Canvas(QtWidgets.QWidget):
+    """The tab: draws the view's last frame and sends it this widget's input and size."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.image = None
+        self.pixels = None  # the bytes `image` reads
+        self.queued = []
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setMinimumSize(64, 64)
+
+    def show_frame(self, header, payload):
+        w, h = int(header["width"]), int(header["height"])
+        if len(payload) != w * h * 4:
+            return
+        self.pixels = payload
+        self.image = QtGui.QImage(payload, w, h, w * 4, QtGui.QImage.Format.Format_RGBA8888)
+        self.image.setDevicePixelRatio(self.devicePixelRatioF())
+        self.update()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        if self.image is None:
+            p.fillRect(self.rect(), QtGui.QColor(204, 191, 168))
+            return
+        # While the view catches up with a new size, the rest is the colour of its bottom.
+        p.fillRect(self.rect(), self.image.pixelColor(0, self.image.height() - 1))
+        p.drawImage(0, 0, self.image)
+
+    # Input goes in batches, one per turn of Qt's event loop.
+    def _send(self, **e):
+        if not self.queued:
+            QtCore.QTimer.singleShot(0, self._flush)
+        self.queued.append(e)
+
+    def _flush(self):
+        events, self.queued = self.queued, []
+        if events:
+            self.view.send_input(events)
+
+    def _pointer(self, t, event, **more):
+        pos = event.position()
+        self._send(t=t, x=pos.x(), y=pos.y(), mods=_mods(event), **more)
+
+    def resizeEvent(self, event):
+        scale = self.devicePixelRatioF()
+        self._send(t="resize", w=round(self.width() * scale), h=round(self.height() * scale), scale=scale)
+
+    def mouseMoveEvent(self, event):
+        self._pointer("move", event)
+
+    def mousePressEvent(self, event):
+        if event.button() in _BUTTONS:
+            self._pointer("button", event, b=_BUTTONS[event.button()], down=True)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() in _BUTTONS:
+            self._pointer("button", event, b=_BUTTONS[event.button()], down=False)
+
+    def mouseDoubleClickEvent(self, event):
+        self.mousePressEvent(event)
+
+    def wheelEvent(self, event):
+        d = event.angleDelta()
+        self._pointer("wheel", event, dx=d.x() / 120.0, dy=d.y() / 120.0)
+        event.accept()
+
+    def leaveEvent(self, event):
+        self._send(t="leave")
+
+    def focusInEvent(self, event):
+        self._send(t="focus", on=True)
+
+    def focusOutEvent(self, event):
+        self._send(t="focus", on=False)
+
+    def focusNextPrevChild(self, forward):
+        return False  # Tab is the view's
+
+    def _key(self, event, down):
+        key = _KEYS.get(event.key())
+        if key is not None:
+            self._send(t="key", key=key, down=down, repeat=event.isAutoRepeat(), mods=_mods(event))
+        if down and event.text() and event.text().isprintable():
+            self._send(t="text", s=event.text())
+
+    def keyPressEvent(self, event):
+        self._key(event, True)
+
+    def keyReleaseEvent(self, event):
+        self._key(event, False)
+
+
 class _CloseWatch(QtCore.QObject):
     def __init__(self, view):
         super().__init__()
@@ -142,6 +265,7 @@ class View(QtCore.QObject):
 
     announced = QtCore.Signal(object)  # the first line's dict, or the error text
     arrived = QtCore.Signal()          # a request (or the end) is in the inbox
+    framed = QtCore.Signal()           # a frame is in `frame`
 
     def __init__(self, doc, exe):
         super().__init__()
@@ -150,6 +274,8 @@ class View(QtCore.QObject):
         self.token = secrets.token_hex(16)
         self.conn = None
         self.sub = None
+        self.canvas = None
+        self.frame = None  # the last frame the view sent and the canvas has not drawn yet
         self.closed = False
         self.log = collections.deque(maxlen=LOG_LINES)
         self.settle = QtCore.QTimer(self)
@@ -158,6 +284,7 @@ class View(QtCore.QObject):
         self.settle.timeout.connect(self._notify)
         self.announced.connect(self._on_announced)
         self.arrived.connect(self._drain)
+        self.framed.connect(self._draw)
         self.app_observer, self.gui_observer = _AppObserver(self), _GuiObserver(self)
         env = dict(os.environ, VIBECAD_TOKEN=self.token)
         env.pop("VIBECAD_ADDR", None)
@@ -206,7 +333,7 @@ class View(QtCore.QObject):
             self.conn.send({"id": 0, "ok": True, "hello": True, "token": self.token,
                             "freecad": ".".join(FreeCAD.Version()[:3]), "python": sys.version.split()[0]})
             threading.Thread(target=self._read_requests, name="vibecad-view-requests", daemon=True).start()
-            self._embed(info.get("window"))
+            self._embed()
         except Exception as e:
             FreeCAD.Console.PrintError("VibeCAD view: %s\n" % core.error_text(e))
             self.close()
@@ -214,14 +341,10 @@ class View(QtCore.QObject):
         FreeCAD.addDocumentObserver(self.app_observer)
         Gui.addDocumentObserver(self.gui_observer)
 
-    def _embed(self, window):
-        if not window:
-            raise RuntimeError("VibeCAD gave no window to put in a tab")
-        foreign = QtGui.QWindow.fromWinId(int(window))
-        container = QtWidgets.QWidget.createWindowContainer(foreign)
-        container.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+    def _embed(self):
+        self.canvas = _Canvas(self)
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
-        self.sub = mdi.addSubWindow(container)
+        self.sub = mdi.addSubWindow(self.canvas)
         self.sub.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.watch = _CloseWatch(self)
         self.sub.installEventFilter(self.watch)
@@ -239,13 +362,31 @@ class View(QtCore.QObject):
         conn = self.conn
         while True:
             try:
-                header, _ = W.recv_frame(conn.sock)
+                header, payload = W.recv_frame(conn.sock)
             except (EOFError, OSError, ValueError):
                 conn.inbox.put(None)
                 self.arrived.emit()
                 return
+            if header.get("frame"):
+                # Only the newest frame matters; one the canvas had no time for is dropped.
+                self.frame = (header, payload)
+                self.framed.emit()
+                continue
             conn.inbox.put(header)
             self.arrived.emit()
+
+    def _draw(self):
+        frame, self.frame = self.frame, None
+        if frame is not None and self.canvas is not None and not self.closed:
+            self.canvas.show_frame(*frame)
+
+    def send_input(self, events):
+        if self.closed or self.conn is None:
+            return
+        try:
+            self.conn.send({"event": "input", "events": events})
+        except OSError:
+            self.close()
 
     def _drain(self):
         if self.closed or self.conn is None:
@@ -311,8 +452,6 @@ class View(QtCore.QObject):
                 remove(obs)
             except Exception:
                 pass
-        # The window goes first: a foreign window left in a closing tab would come back as a
-        # window of its own.
         try:
             self.proc.kill()
             self.proc.wait(5)
@@ -327,6 +466,7 @@ class View(QtCore.QObject):
         if sub is not None:
             sub.removeEventFilter(self.watch)
             sub.close()
+        self.canvas = None
 
 
 def open_view(doc=None):
