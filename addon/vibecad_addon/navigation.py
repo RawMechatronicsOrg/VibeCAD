@@ -4,7 +4,9 @@ Drag with the left button to orbit about the point the view looks at, Z up, as a
 the middle button to look around (the eye stays, the view turns); with the right button, or
 Shift and the left, to pan. A double click, or F, fits the view to the scene. A click without a
 drag reaches FreeCAD as it was: the left button picks, the right opens the context menu. The
-wheel stays FreeCAD's own (it zooms at the pointer when FreeCAD is set so).
+wheel stays FreeCAD's own (it zooms at the pointer when FreeCAD is set so). V, in a 3D view or the
+model tree, hides what is selected, or shows it again, as in Fusion (FreeCAD's own Space does the
+same); it takes V from FreeCAD's "V, ..." view shortcuts there.
 
 FreeCAD's navigation style runs below it and still has the wheel, the keys and whatever this
 leaves alone: the left button while a sketch is open for editing, where it draws and drags.
@@ -159,6 +161,7 @@ class Navigation(QtCore.QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._watched = {}  # widget pointer -> the view it draws
+        self._trees = set()  # pointers of the model trees, for V
         self._drag = None
         self._replaying = False
         self._swallow_release = False
@@ -186,6 +189,13 @@ class Navigation(QtCore.QObject):
                     w.installEventFilter(self)
                     self._watched[key] = (v, name)
                     w.destroyed.connect(lambda _o=None, k=key: self._watched.pop(k, None))
+        for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget):
+            key = _ptr(tree)
+            if key in self._trees or tree.metaObject().className() != "Gui::TreeWidget":
+                continue
+            tree.installEventFilter(self)
+            self._trees.add(key)
+            tree.destroyed.connect(lambda _o=None, k=key: self._trees.discard(k))
 
     # -- what is left to FreeCAD
 
@@ -279,17 +289,24 @@ class Navigation(QtCore.QObject):
         return True
 
     def _key(self, obj, ev, t):
-        entry = self._watched.get(_ptr(obj))
-        if entry is None or not enabled() or ev.key() != Qt.Key.Key_F or ev.modifiers() != Qt.KeyboardModifier.NoModifier:
+        key = ev.key()
+        if key not in (Qt.Key.Key_F, Qt.Key.Key_V) or ev.modifiers() != Qt.KeyboardModifier.NoModifier or not enabled():
             return False
-        view, doc_name = entry
-        if self._sketching(doc_name):
+        entry = self._watched.get(_ptr(obj))
+        if entry is None:
+            if key != Qt.Key.Key_V or _ptr(obj) not in self._trees:
+                return False
+        elif self._sketching(entry[1]):
             return False
         if t == QEvent.Type.ShortcutOverride:
-            ev.accept()  # F is the view's here, not a shortcut's
+            ev.accept()  # the key is the view's here, not a shortcut's
             return True
-        if not ev.isAutoRepeat():
-            view.fitAll()
+        if ev.isAutoRepeat():
+            return True
+        if key == Qt.Key.Key_F:
+            entry[0].fitAll()
+        else:
+            Gui.runCommand("Std_ToggleVisibility", 0)  # selection in any document; none: does nothing
         return True
 
 
@@ -300,7 +317,7 @@ class _ToggleNavigation:
     def GetResources(self):
         return {"MenuText": "VibeCAD navigation", "Checkable": enabled(),
                 "ToolTip": "The VibeCAD window's mouse in the 3D view: drag to orbit, middle-drag to look around, "
-                           "right or Shift-drag to pan, double-click or F to fit"}
+                           "right or Shift-drag to pan, double-click or F to fit, V to hide or show the selection"}
 
     def Activated(self, checked=None):
         on = (not enabled()) if checked is None else bool(checked)
