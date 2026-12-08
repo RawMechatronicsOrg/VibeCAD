@@ -43,8 +43,11 @@ class _Manipulator:
             items.append({"insert": "VibeCAD_ImportScan", "menuItem": "Std_Export"})
         if "VibeCAD_Grid" in Gui.listCommands():
             items.append({"append": "VibeCAD_Grid", "menuItem": "Std_AxisCross"})
-        if "VibeCAD_View" in Gui.listCommands():
+        if "VibeCAD_Navigation" in Gui.listCommands():
             after = "VibeCAD_Grid" if "VibeCAD_Grid" in Gui.listCommands() else "Std_AxisCross"
+            items.append({"append": "VibeCAD_Navigation", "menuItem": after})
+        if "VibeCAD_View" in Gui.listCommands():
+            after = next((c for c in ("VibeCAD_Navigation", "VibeCAD_Grid") if c in Gui.listCommands()), "Std_AxisCross")
             items.append({"append": "VibeCAD_View", "menuItem": after})
         return items
 
@@ -67,7 +70,7 @@ def _start_parts():
     else:
         _log("agent bridge on 127.0.0.1:%d (%s)" % (b.port, b.file))
     Gui.addCommand("VibeCAD_AgentPanel", _ShowPanel())
-    for name in ("scans", "marking", "grid", "viewer"):
+    for name in ("scans", "marking", "grid", "navigation", "viewer"):
         try:
             module = __import__("vibecad_addon." + name, fromlist=["start"])
             module.start()
