@@ -339,15 +339,44 @@ fn call_tool(name: &str, args: Value) -> Value {
     }
 }
 
+/// Reads the discovery file and connects to the port it names.
+///
+/// A window or FreeCAD that dies without closing leaves its agent.json behind, naming a port nobody
+/// listens on. On Windows a second copy can hide the live one: a process started from a packaged
+/// app (Claude Desktop is one) writes new files under LOCALAPPDATA into the package's private copy
+/// of that directory, and this server, started by the same app, reads that copy before the real
+/// file. A FreeCAD the agent launched leaves such a copy; once it is gone the copy hides the
+/// agent.json of the FreeCAD the person started. A refused connection means nothing listens on that
+/// port, so the file is stale: remove it, which uncovers the real file if it was the private copy,
+/// and read again.
+fn connect(file: &std::path::Path) -> Result<(TcpStream, Value)> {
+    let mut removed = Vec::new();
+    loop {
+        let info: Value = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).with_context(|| {
+            let stale = if removed.is_empty() { String::new() } else { format!("; removed a stale one that named {}", removed.join(", ")) };
+            format!(
+                "neither VibeCAD nor FreeCAD with the VibeCAD addon is running (no {}{stale}); ask the person to start one",
+                file.display()
+            )
+        })?;
+        let port = info["port"].as_u64().context("agent.json has no port")? as u16;
+        match TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)) {
+            Ok(sock) => return Ok((sock, info)),
+            // Two copies at most: the private one and the real one.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && removed.len() < 2 => {
+                removed.push(format!("port {port} (pid {})", info["pid"]));
+                if std::fs::remove_file(file).is_err() {
+                    return Err(e).context("VibeCAD (or FreeCAD with its addon) does not answer; it may have closed");
+                }
+            }
+            Err(e) => return Err(e).context("VibeCAD (or FreeCAD with its addon) does not answer; it may have closed"),
+        }
+    }
+}
+
 fn ask_window(tool: &str, args: &Value) -> Result<Value> {
     let file = discovery_file().context("no directory for agent.json")?;
-    let info: Value = std::fs::read(&file)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .with_context(|| format!("neither VibeCAD nor FreeCAD with the VibeCAD addon is running (no {}); ask the person to start one", file.display()))?;
-    let port = info["port"].as_u64().context("agent.json has no port")? as u16;
-    let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))
-        .context("VibeCAD (or FreeCAD with its addon) does not answer; it may have closed")?;
+    let (mut sock, info) = connect(&file)?;
     let mut req = serde_json::to_vec(&json!({ "token": info["token"], "tool": tool, "args": args }))?;
     req.push(b'\n');
     sock.write_all(&req)?;
@@ -357,4 +386,35 @@ fn ask_window(tool: &str, args: &Value) -> Result<Value> {
         bail!("VibeCAD closed the connection");
     }
     Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discovery_in_temp(name: &str, port: u16) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vibecad-mcp-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent.json");
+        std::fs::write(&file, json!({ "port": port, "token": "t", "pid": 1 }).to_string()).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_stale_discovery_file_is_removed() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = discovery_in_temp("stale", port);
+        let err = connect(&file).unwrap_err().to_string();
+        assert!(!file.exists());
+        assert!(err.contains(&format!("removed a stale one that named port {port}")), "{err}");
+    }
+
+    #[test]
+    fn a_live_discovery_file_is_kept() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let file = discovery_in_temp("live", listener.local_addr().unwrap().port());
+        let (_, info) = connect(&file).unwrap();
+        assert_eq!(info["token"], "t");
+        assert!(file.exists());
+    }
 }
