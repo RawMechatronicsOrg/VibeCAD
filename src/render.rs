@@ -385,9 +385,55 @@ fn vs_bg(@builtin(vertex_index) i: u32) -> BgOut {
     return o;
 }
 
+// Paper under the gradient, in screen pixels so it stays put while the camera moves: soft
+// cloudy unevenness, fibres lying mostly one way, and a fine grain. A few percent each, so it
+// reads as a surface without drawing the eye.
+fn hash2(p: vec2<i32>) -> f32 {
+    var h = bitcast<u32>(p.x) * 1597334677u ^ bitcast<u32>(p.y) * 3812015801u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return f32(h ^ (h >> 16u)) / 4294967295.0;
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = mix(hash2(i), hash2(i + vec2<i32>(1, 0)), s.x);
+    let b = mix(hash2(i + vec2<i32>(0, 1)), hash2(i + vec2<i32>(1, 1)), s.x);
+    return mix(a, b, s.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var q = p;
+    for (var k = 0; k < 4; k++) {
+        sum += amp * value_noise(q);
+        q = q * 2.03 + vec2<f32>(17.1, 9.3);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+fn fibres(px: vec2<f32>, dir: vec2<f32>, seed: vec2<f32>) -> f32 {
+    let along = vec2<f32>(dot(px, dir), dot(px, vec2<f32>(-dir.y, dir.x)));
+    // Stretched noise, kept only where it peaks: short, thin, scattered strands.
+    return max(fbm(along / vec2<f32>(16.0, 2.0) + seed) - 0.62, 0.0);
+}
+
+fn paper(px: vec2<f32>) -> f32 {
+    let clouds = fbm(px / 260.0) - 0.5;
+    let mottle = fbm(px / 45.0 + vec2<f32>(51.0, 7.0)) - 0.5;
+    let strands = fibres(px, vec2<f32>(0.94, 0.34), vec2<f32>(0.0)) + fibres(px, vec2<f32>(0.42, -0.91), vec2<f32>(33.0, 71.0));
+    let grain = hash2(vec2<i32>(px)) - 0.5;
+    return 1.0 + clouds * 0.05 + mottle * 0.018 - strands * 0.09 + grain * 0.02;
+}
+
 @fragment
 fn fs_bg(v: BgOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0)), 1.0);
+    let c = mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0));
+    return vec4<f32>(clamp(c * paper(v.clip.xy), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
 // The ground grid: a square on z = 0 around the origin, drawn per pixel. Minor and major lines,
