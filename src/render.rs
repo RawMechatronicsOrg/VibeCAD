@@ -227,7 +227,7 @@ fn env_brdf(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
 // the key light is and a fainter one across from it. Rougher surfaces see it blurred.
 fn environment(r: vec3<f32>, rough: f32) -> vec3<f32> {
     let horizon = to_linear(u.bg.rgb);
-    let top = to_linear(mix(u.bg.rgb, vec3<f32>(1.0), 0.85));
+    let top = to_linear(bg_top());
     let blur = mix(0.04, 0.9, rough);
     let sky = mix(horizon, top, clamp(r.z, 0.0, 1.0));
     var c = mix(horizon * 0.3, sky, smoothstep(-blur, blur, r.z));
@@ -296,7 +296,8 @@ fn fs_floor(v: FOut) -> @location(0) vec4<f32> {
     let fade = 1.0 - smoothstep(0.45, 1.0, length(v.p - u.floor.xy) / u.floor.w);
     let lit = shadow_at(vec3<f32>(v.p, u.floor.z), vec3<f32>(0.0, 0.0, 1.0));
     let occ = textureLoad(occlusion, vec2<i32>(v.clip.xy), 0).r;
-    return vec4<f32>(0.02, 0.025, 0.035, (1.0 - lit * occ) * 0.55 * fade);
+    // A shadow of the background's own hue, darker, as a shadow on that paper would be.
+    return vec4<f32>(u.bg.rgb * 0.12, (1.0 - lit * occ) * 0.55 * fade);
 }
 
 @fragment
@@ -365,6 +366,11 @@ fn fs_box(v: BOut) -> @location(0) vec4<f32> {
 }
 
 // The background: a vertical gradient from near white at the top to `bg` at the bottom.
+// The top keeps a little of the bottom's hue, so a warm background stays warm all the way up.
+fn bg_top() -> vec3<f32> {
+    return mix(u.bg.rgb, vec3<f32>(1.0), 0.8);
+}
+
 struct BgOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) t: f32,
@@ -381,8 +387,7 @@ fn vs_bg(@builtin(vertex_index) i: u32) -> BgOut {
 
 @fragment
 fn fs_bg(v: BgOut) -> @location(0) vec4<f32> {
-    let top = mix(u.bg.rgb, vec3<f32>(1.0), 0.85);
-    return vec4<f32>(mix(u.bg.rgb, top, clamp(v.t, 0.0, 1.0)), 1.0);
+    return vec4<f32>(mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0)), 1.0);
 }
 
 // The ground grid: a square on z = 0 around the origin, drawn per pixel. Minor and major lines,
@@ -2569,6 +2574,13 @@ impl Renderer {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
         started.elapsed().as_secs_f64() * 1e3 / n.max(1) as f64
+    }
+
+    /// The square of floor the studio light draws its shadows on, when it draws one: the
+    /// camera's depth range must hold it, or the far plane cuts the shadows off.
+    pub fn floor_box(&self) -> Option<(Vec3, Vec3)> {
+        let [x, y, z, r] = self.scene.as_ref()?.light?.floor;
+        Some((Vec3::new(x - r, y - r, z), Vec3::new(x + r, y + r, z)))
     }
 
     /// Size in pixels of the last frame.

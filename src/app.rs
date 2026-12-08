@@ -2464,6 +2464,11 @@ impl App {
             let h = g.half * 1.01;
             drawn = (drawn.0.min(Vec3::new(-h, -h, 0.0)), drawn.1.max(Vec3::new(h, h, 0.0)));
         }
+        if self.studio_light
+            && let Some((lo, hi)) = self.renderer.floor_box()
+        {
+            drawn = (drawn.0.min(lo), drawn.1.max(hi));
+        }
         Frame {
             view_proj: self.camera.view_proj(size.0 as f32 / size.1.max(1) as f32, drawn),
             forward: self.camera.forward(),
@@ -2828,8 +2833,8 @@ impl App {
     }
 }
 
-/// The bottom of the view's light background; the top is near white.
-const BACKGROUND: [f64; 3] = [0.84, 0.86, 0.89];
+/// The bottom of the view's light background, a warm beige; the top is near white.
+const BACKGROUND: [f64; 3] = [0.80, 0.75, 0.66];
 
 /// The plane of the agent's `new_sketch` ({object, face} | {object} | {base}), as the worker
 /// takes a reference ({obj, sub} | {base}).
