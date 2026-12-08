@@ -933,12 +933,14 @@ class Modelling:
         middle the point and the direction out of the corner (the sum of its faces' normals)."""
         o, shape, m = self._placed(req["obj"])
         tol = self._detail(shape)
-        edges = shape.Edges
+        # Every read of shape.Faces (and Edges, Vertexes) builds a new list of the shape's
+        # sub-shapes: read each once.
+        edges, faces, vertexes = shape.Edges, shape.Faces, shape.Vertexes
         index = {}
         for i, e in enumerate(edges):
             index.setdefault(e.hashCode(), []).append(i)
         faces_of = [[] for _ in edges]
-        for fi, f in enumerate(shape.Faces):
+        for fi, f in enumerate(faces):
             for fe in f.Edges:
                 for i in index.get(fe.hashCode(), []):
                     if edges[i].isSame(fe) and fi not in faces_of[i]:
@@ -956,7 +958,7 @@ class Modelling:
             out_dir = FreeCAD.Vector()
             normals = []
             for fi in faces_of[i]:
-                f = shape.Faces[fi]
+                f = faces[fi]
                 try:
                     u, v = f.Surface.parameter(mid)
                     normals.append(f.normalAt(u, v))
@@ -967,20 +969,20 @@ class Modelling:
                         "points": [_vec(m.multVec(p)) for p in pts],
                         "mid": _vec(m.multVec(mid)),
                         "out": _vec(_direction(m, mid, out_dir)),
-                        "convex": _convex(e, mid_t, [shape.Faces[fi] for fi in faces_of[i]], normals, tol)})
+                        "convex": _convex(e, mid_t, [faces[fi] for fi in faces_of[i]], normals, tol)})
         # The corners: per vertex its number ("Vertex<i>"), where it is and the edges (0-based)
         # that end there, so that the view picks only corners of faces it sees.
         corner = {}
-        for i, v in enumerate(shape.Vertexes):
+        for i, v in enumerate(vertexes):
             corner.setdefault(v.hashCode(), []).append(i)
-        edges_of = [[] for _ in shape.Vertexes]
+        edges_of = [[] for _ in vertexes]
         for ei, e in enumerate(edges):
             for ev in e.Vertexes:
                 for i in corner.get(ev.hashCode(), []):
-                    if shape.Vertexes[i].isSame(ev) and ei not in edges_of[i]:
+                    if vertexes[i].isSame(ev) and ei not in edges_of[i]:
                         edges_of[i].append(ei)
         vertices = [{"i": i + 1, "at": _vec(m.multVec(v.Point)), "edges": edges_of[i]}
-                    for i, v in enumerate(shape.Vertexes)]
+                    for i, v in enumerate(vertexes)]
         return {"obj": o.Name, "edges": out, "vertices": vertices}
 
     def cmd_face(self, req):
