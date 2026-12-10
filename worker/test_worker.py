@@ -361,6 +361,26 @@ def check_new_document(cl):
     assert 500 < tris < 20000, tris
 
 
+def check_moved_parts(cl):
+    """A body keeps its shape and fingerprint between two states only while neither its shape
+    nor the placement of what holds it changes: moving its App::Part alone changes it, and a
+    body nothing touched stays out of the changes and the diff (in a new document with a ball)."""
+    made, _ = cl.call("script", code="show(Part.makeBox(10, 10, 10), 'Block')\n"
+                                     "doc.addObject('App::Part', 'Asm').addObject(doc.getObject('Block'))")
+    assert made["changed_bodies"] == ["Block"], made
+    moved, _ = cl.call("script", code="doc.getObject('Asm').Placement.Base = App.Vector(30, 0, 0)")
+    print("App::Part moved:", moved["changed_bodies"], moved["state_before"], moved["state_after"])
+    assert moved["changed_bodies"] == ["Block"], moved
+    states0 = len(cl.call("timeline")[0]["states"])
+    cl.call("tree")
+    assert len(cl.call("timeline")[0]["states"]) == states0, "reading adds no state"
+    d, _ = cl.call("diff", before=made["state_after"], sections=False)
+    change = {b["body"]: b["change"] for b in d["bodies"]}
+    assert change == {"Ball": "unchanged", "Block": "changed"}, change
+    block = next(b for b in d["bodies"] if b["body"] == "Block")
+    assert abs(block["added"]["volume"] - 1000) < 1e-6 and abs(block["removed"]["volume"] - 1000) < 1e-6, block
+
+
 def _error(cl, cmd, **kw):
     """The error a command is refused with."""
     try:
@@ -499,6 +519,7 @@ def main(paths):
         ok, _ = cl.call("tree")
         print("still serving after NaN:", ok["ok"])
     check_new_document(cl)
+    check_moved_parts(cl)
     cl.close()
 
     # A new FreeCAD process finds every mesh in the disk cache; the edit above did not leave

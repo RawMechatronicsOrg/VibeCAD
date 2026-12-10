@@ -1751,6 +1751,7 @@ class Worker(Modelling):
         self.next_job = 1
         self.crashed = []      # (key, shape) of shapes that stopped two tessellators
         self.states = []       # see `_record`
+        self.bodies = {}       # body name -> its last shape, placement and fingerprint: see `_bodies`
         self.next_state = 0
         self.trials = {}       # dry runs: id -> state, see `cmd_set_props`
         self.next_trial = 0
@@ -1821,6 +1822,7 @@ class Worker(Modelling):
         self.path, self.gui, self.gui_files = None, {}, {}
         self.vis_changes = {}
         self.mesh_cache.clear()
+        self.bodies.clear()
         self.tol, self.tol_key = None, None
         self.edited = False
         # Shapes of the document closed or reloaded: not worth waiting for.
@@ -2132,8 +2134,7 @@ class Worker(Modelling):
 
     def _trial(self, cause):
         """The shapes of a dry run, as a state outside the timeline, against the last state."""
-        shapes = solid_bodies(self._doc())
-        prints = {name: fingerprint(s) for name, (s, _) in shapes.items()}
+        shapes, prints = self._bodies()
         last = self.states[-1]
         changed = [n for n in sorted(set(prints) | set(last["prints"])) if last["prints"].get(n) != prints.get(n)]
         self.next_trial += 1
@@ -2222,8 +2223,7 @@ class Worker(Modelling):
 
     def _record(self, cause, label=None, force=False):
         """Add a state if a body changed since the last one (or `force`); its id, or None."""
-        shapes = solid_bodies(self._doc())
-        prints = {name: fingerprint(s) for name, (s, _) in shapes.items()}
+        shapes, prints = self._bodies()
         last = self.states[-1] if self.states else None
         changed = []
         for name in sorted(set(prints) | set(last["prints"] if last else {})):
@@ -2240,15 +2240,46 @@ class Worker(Modelling):
             del self.states[1]  # keep the opened document's state, drop the oldest after it
         return sid
 
+    def _bodies(self):
+        """({body: (shape in document coordinates, label)}, {body: fingerprint}) of the
+        document now. A body whose shape and placement are the ones of the last call keeps its
+        shape and fingerprint from then, and one that only moved keeps its volume, area and
+        faces: those of a curved part take OCCT up to a second, and an edit changes few bodies
+        (moving an App::Part moves every body in it, and changes none of them)."""
+        shapes, prints, kept = {}, {}, {}
+        for name, (own, matrix, label) in placed_bodies(self._doc()).items():
+            key = tuple(matrix.A)
+            last = self.bodies.get(name)
+            if last is not None and last[1] == key and last[0].isSame(own):
+                shape, p = last[2], last[3]
+            else:
+                try:
+                    shape = own if matrix.isUnity() else own.transformed(matrix)
+                except Exception:
+                    continue
+                if last is not None and last[0].isPartner(own) and last[0].Orientation == own.Orientation:
+                    p = last[3][:3] + (box_print(shape),)
+                else:
+                    p = fingerprint(shape)
+            shapes[name] = (shape, label)
+            prints[name] = p
+            kept[name] = (own, key, shape, p)
+        self.bodies = kept
+        return shapes, prints
+
     def _state(self, sid):
         """{body: (shape, label)} of a state id, or of the document now for "current"."""
+        return self._state_prints(sid)[0]
+
+    def _state_prints(self, sid):
+        """(shapes as `_state` gives them, {body: fingerprint}) of a state id or "current"."""
         if sid in (None, "", "current"):
-            return solid_bodies(self._doc())
+            return self._bodies()
         for s in self.states:
             if s["id"] == sid:
-                return s["shapes"]
+                return s["shapes"], s["prints"]
         if sid in self.trials:
-            return self.trials[sid]["shapes"]
+            return self.trials[sid]["shapes"], self.trials[sid]["prints"]
         raise KeyError("no state %s; get_timeline lists the states, and the trial states of the "
                        "last %d dry runs are kept" % (sid, MAX_TRIALS))
 
@@ -2317,16 +2348,18 @@ class Worker(Modelling):
         and not in `before`, "removed" the other way round. Each comes with its volume, box,
         centre and faces; with "sections" (default on), three cuts through the changed region,
         one per axis, as `slice` gives them."""
-        before = self._pick_bodies(self._state(req["before"]), req.get("body"))
-        after = self._pick_bodies(self._state(req.get("state")), req.get("body"))
+        before, before_prints = self._state_prints(req["before"])
+        after, after_prints = self._state_prints(req.get("state"))
+        before = self._pick_bodies(before, req.get("body"))
+        after = self._pick_bodies(after, req.get("body"))
         bodies, changed_box = [], FreeCAD.BoundBox()
         for name in sorted(set(before) | set(after)):
             b, a = before.get(name), after.get(name)
             label = (a or b)[1]
             entry = {"body": name, "label": label}
-            if b is not None and a is not None and fingerprint(b[0]) == fingerprint(a[0]):
+            if b is not None and a is not None and before_prints[name] == after_prints[name]:
                 entry["change"] = "unchanged"
-                entry["volume"] = round(a[0].Volume, 6)
+                entry["volume"] = after_prints[name][0]
                 bodies.append(entry)
                 continue
             try:
@@ -2940,8 +2973,9 @@ class Worker(Modelling):
         return finish
 
 
-def solid_bodies(doc):
-    """{name: (shape with solids in document coordinates, label)} of the document's parts.
+def placed_bodies(doc):
+    """{name: (shape with solids in its own coordinates, matrix into document coordinates,
+    label)} of the document's parts.
 
     A part is a PartDesign Body (its features belong to it), or any other object with solids
     that no other shape takes as an input: the result of a Part boolean, not its tools; the
@@ -2963,11 +2997,9 @@ def solid_bodies(doc):
         try:
             if not shape.Solids:
                 continue
-            if not matrix.isUnity():
-                shape = shape.transformed(matrix)
         except Exception:
             continue
-        out[o.Name] = (shape, o.Label)
+        out[o.Name] = (shape, matrix, o.Label)
     return out
 
 
@@ -2981,9 +3013,13 @@ def _body_of(o):
 def fingerprint(shape):
     """What tells two shapes of a body apart: volume, area, face count and box, rounded. A
     recompute makes new shapes even where nothing moved; this says whether anything did."""
+    return (round(shape.Volume, 6), round(shape.Area, 6), len(shape.Faces), box_print(shape))
+
+
+def box_print(shape):
+    """The box part of `fingerprint`: the only part that moving a shape changes."""
     bb = shape.BoundBox
-    return (round(shape.Volume, 6), round(shape.Area, 6), len(shape.Faces),
-            tuple(round(v, 5) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)))
+    return tuple(round(v, 5) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
 
 
 def plane_normal(req):
