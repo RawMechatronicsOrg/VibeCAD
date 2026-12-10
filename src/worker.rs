@@ -60,6 +60,8 @@ pub enum Part {
     Boxes(Box<SceneData>),
     Meshes(Box<MeshBatch>, Progress),
     Progress(Progress),
+    /// How far FreeCAD got reading a document: objects restored of the ones its file lists.
+    Opening { done: u64, total: u64 },
 }
 
 pub enum Event {
@@ -476,6 +478,10 @@ fn decode_part(header: &Value, payload: &[u8]) -> Result<Part, String> {
         Some("boxes") => parse_boxes(header).map(|s| Part::Boxes(Box::new(s))),
         Some("meshes") => parse_meshes(header, payload).map(|b| Part::Meshes(Box::new(b), progress(&header["progress"]))),
         Some("progress") => Ok(Part::Progress(progress(&header["progress"]))),
+        Some("opening") => Ok(Part::Opening {
+            done: header["opening"]["done"].as_u64().unwrap_or(0),
+            total: header["opening"]["total"].as_u64().unwrap_or(0),
+        }),
         other => Err(anyhow!("unknown stream frame {other:?}")),
     });
     decoded.map_err(|_| "decoding the scene panicked".to_string()).and_then(|r| r.map_err(|e| format!("{e:#}")))

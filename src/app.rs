@@ -175,6 +175,25 @@ struct Loading {
     fitted: Option<[f32; 8]>,
 }
 
+/// An open (or reload) request and how far FreeCAD got reading the file.
+struct Opening {
+    id: u64,
+    name: String,
+    again: bool,
+    started: Instant,
+    done: u64,
+    total: u64,
+}
+
+/// What the view shows while something loads: a title, a fraction (None: not known, the bar
+/// sweeps), a second line and a note on the right.
+struct LoadStatus {
+    title: String,
+    fraction: Option<f32>,
+    detail: Option<String>,
+    note: Option<String>,
+}
+
 #[derive(Clone, PartialEq)]
 struct Selection {
     obj: String,
@@ -229,6 +248,8 @@ pub struct App {
     /// Where the 3D view was drawn last frame; the floating panels sit over it.
     view_rect: Option<egui::Rect>,
     loading: Option<Loading>,
+    /// The document FreeCAD is reading, while its open request waits.
+    opening: Option<Opening>,
     /// When the document shown was asked for, for the load timeline.
     opened_at: Option<Instant>,
     /// How the last scene stream went, in milliseconds since it was asked for.
@@ -339,6 +360,7 @@ impl App {
             view_rect: None,
             loading: None,
             opened_at: None,
+            opening: None,
             last_load: None,
             bridge: if SelfTest::from_env().is_some() {
                 Err("off in the self-test".into()) // it would take the user's window's agent.json
@@ -386,6 +408,10 @@ impl App {
             return None;
         }
         let id = self.worker.send(cmd, args);
+        if let Pending::Open(path) | Pending::Reload(path) = &kind {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            self.opening = Some(Opening { id, name, again: matches!(kind, Pending::Reload(_)), started: Instant::now(), done: 0, total: 0 });
+        }
         if let Pending::Scene { fit } = kind {
             // A newer scene replaces the one streaming; the worker ends that one early, and
             // whatever of it still arrives is ignored.
@@ -929,6 +955,12 @@ impl App {
 
     /// A frame of the scene stream being received; frames of a replaced stream are dropped.
     fn on_stream(&mut self, id: u64, part: Result<Part, String>) {
+        if let Ok(Part::Opening { done, total }) = part {
+            if let Some(o) = self.opening.as_mut().filter(|o| o.id == id) {
+                (o.done, o.total) = (done, total);
+            }
+            return;
+        }
         let Some(l) = self.loading.as_mut().filter(|l| l.id == id) else { return };
         let since = l.started.elapsed().as_secs_f64() * 1e3;
         match part {
@@ -943,6 +975,7 @@ impl App {
                 }
             }
             Ok(Part::Progress(p)) => self.note_progress(p),
+            Ok(Part::Opening { .. }) => {}
             Ok(Part::Meshes(batch, p)) => {
                 if l.first_meshes_ms.is_none() {
                     l.first_meshes_ms = Some(since);
@@ -1708,12 +1741,10 @@ impl App {
         let painter = ui.painter_at(rect);
         let hint = if self.worker_error.is_some() {
             Some("FreeCAD worker stopped — see the status line, or FILE → Restart")
-        } else if self.freecad.is_none() {
-            Some("Starting FreeCAD…")
+        } else if self.load_status().is_some() {
+            None
         } else if self.doc_label.is_none() {
             Some("Open a FreeCAD document: FILE → Open (Ctrl+O)")
-        } else if self.scene.is_none() {
-            Some("Reading shapes…")
         } else {
             None
         };
@@ -1732,39 +1763,92 @@ impl App {
 }
 
 impl App {
-    /// Over the bottom of the 3D view while a scene loads: how far, which part, time left.
-    fn progress_panel(&self, ui: &egui::Ui, view: egui::Rect) {
-        let Some(l) = &self.loading else { return };
-        let Some(p) = &l.progress else { return };
-        if p.total_faces == 0 || self.scene.is_none() {
-            return;
+    /// What is loading now, from FreeCAD starting to the last mesh; None when nothing is.
+    fn load_status(&self) -> Option<LoadStatus> {
+        let seconds = |t: Instant| Some(format!("{} s", t.elapsed().as_secs()));
+        if self.worker_error.is_some() {
+            return None;
         }
-        let frac = (p.done_faces as f32 / p.total_faces as f32).clamp(0.0, 1.0);
-        // Time left from the pace since counting started; cached shapes make it jump early on.
-        let eta = l.counting_since.and_then(|(t0, d0)| {
-            let (secs, done) = (t0.elapsed().as_secs_f64(), p.done_faces.saturating_sub(d0));
-            (secs > 1.0 && done > 0).then(|| secs * (p.total_faces - p.done_faces) as f64 / done as f64)
-        });
+        if self.freecad.is_none() {
+            return Some(LoadStatus { title: "Starting FreeCAD…".into(), fraction: None, detail: None, note: None });
+        }
+        if let Some(o) = self.opening.as_ref().filter(|o| self.pending.contains_key(&o.id)) {
+            let known = o.total > 0;
+            return Some(LoadStatus {
+                title: format!("{} {}", if o.again { "Loading again" } else { "Opening" }, o.name),
+                fraction: known.then(|| (o.done as f32 / o.total as f32).clamp(0.0, 1.0)),
+                detail: Some(if known { format!("FreeCAD is reading it: {} of {} objects", o.done, o.total) } else { "FreeCAD is reading it".into() }),
+                note: seconds(o.started),
+            });
+        }
+        let l = self.loading.as_ref()?;
+        match &l.progress {
+            Some(p) if p.total_faces > 0 && self.scene.is_some() => {
+                let frac = (p.done_faces as f32 / p.total_faces as f32).clamp(0.0, 1.0);
+                // Time left from the pace since counting started; cached shapes make it jump early on.
+                let eta = l.counting_since.and_then(|(t0, d0)| {
+                    let (secs, done) = (t0.elapsed().as_secs_f64(), p.done_faces.saturating_sub(d0));
+                    (secs > 1.0 && done > 0).then(|| secs * (p.total_faces - p.done_faces) as f64 / done as f64)
+                });
+                // Link paths run long; their end names the part.
+                let detail = p.obj.as_ref().map(|obj| {
+                    let chars: Vec<char> = obj.chars().collect();
+                    if chars.len() > 58 { std::iter::once('…').chain(chars[chars.len() - 57..].iter().copied()).collect() } else { obj.clone() }
+                });
+                Some(LoadStatus {
+                    title: format!("Loading shapes {:.0}%", frac * 100.0),
+                    fraction: Some(frac),
+                    detail,
+                    note: eta.map(|eta| if eta >= 60.0 { format!("about {} min left", (eta / 60.0).ceil()) } else { format!("about {} s left", eta.ceil().max(1.0)) }),
+                })
+            }
+            // A refresh after an edit is usually done before anyone could read a panel.
+            _ if !l.fit && self.scene.is_some() && l.started.elapsed().as_secs_f32() < 0.5 => None,
+            // Before the boxes, and between them and the first shape FreeCAD meshes.
+            _ => Some(LoadStatus {
+                title: if self.scene.is_none() { "Reading shapes…".into() } else { "Preparing meshes…".into() },
+                fraction: None,
+                detail: None,
+                note: seconds(l.started),
+            }),
+        }
+    }
+
+    /// While something loads: a panel with a bar, over the middle of an empty view or the
+    /// bottom of the scene. The bar sweeps where how far is not known, so the view never sits
+    /// still while the window waits.
+    fn progress_panel(&self, ui: &egui::Ui, view: egui::Rect) {
+        let Some(s) = self.load_status() else { return };
+        // The sweep and the seconds move on their own.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         let v = ui.visuals();
-        let panel = egui::Rect::from_center_size(egui::pos2(view.center().x, view.bottom() - 64.0), egui::vec2(400.0_f32.min(view.width() - 20.0), 62.0));
+        let size = egui::vec2(400.0_f32.min(view.width() - 20.0), 62.0);
+        let center = if self.scene.is_none() { view.center() } else { egui::pos2(view.center().x, view.bottom() - 64.0) };
+        let panel = egui::Rect::from_center_size(center, size);
         let painter = ui.painter_at(view);
         painter.rect(panel, 6.0, v.panel_fill.gamma_multiply(0.82), egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
         let font = egui::FontId::proportional(12.0);
         let left = panel.left_top() + egui::vec2(10.0, 8.0);
-        painter.text(left, egui::Align2::LEFT_TOP, format!("Loading shapes {:.0}%", frac * 100.0), font.clone(), v.text_color());
-        if let Some(obj) = &p.obj {
-            // Link paths run long; their end names the part.
-            let chars: Vec<char> = obj.chars().collect();
-            let shown: String = if chars.len() > 58 { std::iter::once('…').chain(chars[chars.len() - 57..].iter().copied()).collect() } else { obj.clone() };
-            painter.text(left + egui::vec2(0.0, 17.0), egui::Align2::LEFT_TOP, shown, font.clone(), v.weak_text_color());
+        painter.text(left, egui::Align2::LEFT_TOP, &s.title, font.clone(), v.text_color());
+        if let Some(d) = &s.detail {
+            painter.text(left + egui::vec2(0.0, 17.0), egui::Align2::LEFT_TOP, d, font.clone(), v.weak_text_color());
         }
-        if let Some(eta) = eta {
-            let text = if eta >= 60.0 { format!("about {} min left", (eta / 60.0).ceil()) } else { format!("about {} s left", eta.ceil().max(1.0)) };
-            painter.text(panel.right_top() + egui::vec2(-10.0, 8.0), egui::Align2::RIGHT_TOP, text, font, v.weak_text_color());
+        if let Some(n) = &s.note {
+            painter.text(panel.right_top() + egui::vec2(-10.0, 8.0), egui::Align2::RIGHT_TOP, n, font, v.weak_text_color());
         }
         let bar = egui::Rect::from_min_size(panel.left_bottom() + egui::vec2(10.0, -14.0), egui::vec2(panel.width() - 20.0, 6.0));
         painter.rect_filled(bar, 3.0, v.extreme_bg_color);
-        painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())), 3.0, v.selection.bg_fill);
+        let (from, to) = match s.fraction {
+            Some(f) => (0.0, f),
+            None => {
+                // A third of the bar sliding across, once every 1.4 s.
+                let t = (ui.input(|i| i.time) / 1.4).fract() as f32;
+                let x = t * 1.35 - 0.35;
+                (x.max(0.0), (x + 0.35).min(1.0))
+            }
+        };
+        let fill = egui::Rect::from_x_y_ranges(bar.left() + bar.width() * from..=bar.left() + bar.width() * to, bar.y_range());
+        painter.rect_filled(fill, 3.0, v.selection.bg_fill);
     }
 
     fn capture(&self, t: &SelfTest, name: &str) -> Value {
@@ -2909,8 +2993,8 @@ impl App {
     }
 }
 
-/// The bottom of the view's light background, a warm beige; the top is near white.
-const BACKGROUND: [f64; 3] = [0.80, 0.75, 0.66];
+/// The view's light background: plain white, as Fusion's default (its "Photo Booth" scene).
+const BACKGROUND: [f64; 3] = [1.0, 1.0, 1.0];
 /// Blueprint paper, a deep cyanotype blue.
 const BLUEPRINT: [f64; 3] = [0.09, 0.25, 0.48];
 

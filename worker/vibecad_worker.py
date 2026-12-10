@@ -1764,7 +1764,7 @@ class Worker(Modelling):
             # Another program wrote the file: FreeCAD would hand back the document it holds,
             # so close that one and read the file again.
             self._close()
-        new = FreeCAD.openDocument(path)  # raises on a bad file; the open document stays
+        new = self._open_reporting(path, req.get("id"))  # raises on a bad file; the open document stays
         # Opening the open document again keeps it as it is, edits included.
         still_edited = self.edited and self.doc is not None and self.doc.Name == new.Name
         if self.doc is not None and self.doc.Name != new.Name:
@@ -1780,6 +1780,39 @@ class Worker(Modelling):
             self.trials.clear()
             self._record("open")
         return {"name": self.doc.Name, "label": self.doc.Label, "path": path}
+
+    def _open_reporting(self, path, rid):
+        """`FreeCAD.openDocument`, streaming how far it got: frames with the request's id,
+        "partial": true, "stream": "opening" and "opening": {"done", "total"}, the objects
+        FreeCAD has restored of the ones the file lists, about ten a second."""
+        total = document_object_count(path)
+        if not total or self.conn is None:
+            return FreeCAD.openDocument(path)
+        seen, last = set(), [0.0]
+
+        def report(force=False):
+            now = time.time()
+            if force or now - last[0] >= 0.1:
+                last[0] = now
+                self._send({"id": rid, "partial": True, "stream": "opening",
+                            "opening": {"done": min(len(seen), total), "total": total}})
+
+        class Watch:
+            # FreeCAD creates every object first, then restores their properties one by one.
+            def slotChangedObject(self, obj, prop):
+                try:
+                    seen.add(obj.Name)
+                except Exception:
+                    return
+                report()
+
+        watch = Watch()
+        report(force=True)
+        FreeCAD.addDocumentObserver(watch)
+        try:
+            return FreeCAD.openDocument(path)
+        finally:
+            FreeCAD.removeDocumentObserver(watch)
 
     def cmd_new(self, req):
         self._close()
@@ -2249,7 +2282,9 @@ class Worker(Modelling):
         document now. A body whose shape and placement are the ones of the last call keeps its
         shape and fingerprint from then, and one that only moved keeps its volume, area and
         faces: those of a curved part take OCCT up to a second, and an edit changes few bodies
-        (moving an App::Part moves every body in it, and changes none of them)."""
+        (moving an App::Part moves every body in it, and changes none of them). Volume and area
+        are worked out only when read (see `Fingerprint`), so opening a document does not wait
+        for those of every body."""
         shapes, prints, kept = {}, {}, {}
         for name, (own, matrix, label) in placed_bodies(self._doc()).items():
             key = tuple(matrix.A)
@@ -2262,9 +2297,9 @@ class Worker(Modelling):
                 except Exception:
                     continue
                 if last is not None and last[0].isPartner(own) and last[0].Orientation == own.Orientation:
-                    p = last[3][:3] + (box_print(shape),)
+                    p = Fingerprint(last[3].core, box_print(shape))
                 else:
-                    p = fingerprint(shape)
+                    p = Fingerprint(ShapeMeasures(shape), box_print(shape))
             shapes[name] = (shape, label)
             prints[name] = p
             kept[name] = (own, key, shape, p)
@@ -3014,14 +3049,50 @@ def _body_of(o):
     return None
 
 
-def fingerprint(shape):
-    """What tells two shapes of a body apart: volume, area, face count and box, rounded. A
-    recompute makes new shapes even where nothing moved; this says whether anything did."""
-    return (round(shape.Volume, 6), round(shape.Area, 6), len(shape.Faces), box_print(shape))
+class ShapeMeasures:
+    """A shape's volume, area and face count, rounded, worked out the first time they are
+    read: for a curved part OCCT takes up to a second, and most bodies of an opened document
+    are never compared with another shape of theirs."""
+    __slots__ = ("shape", "value")
+
+    def __init__(self, shape):
+        self.shape, self.value = shape, None
+
+    def get(self):
+        if self.value is None:
+            s = self.shape
+            self.value = (round(s.Volume, 6), round(s.Area, 6), len(s.Faces))
+            self.shape = None
+        return self.value
+
+
+class Fingerprint:
+    """What tells two shapes of a body apart: volume, area, face count and box, rounded, read
+    as the tuple (volume, area, faces, box). A recompute makes new shapes even where nothing
+    moved; this says whether anything did. A body that only moved shares the measures of its
+    shape before, so the two compare by their boxes alone and neither is measured."""
+    __slots__ = ("core", "box")
+    __hash__ = None
+
+    def __init__(self, core, box):
+        self.core, self.box = core, box
+
+    def value(self):
+        return self.core.get() + (self.box,)
+
+    def __eq__(self, other):
+        if isinstance(other, Fingerprint):
+            if other.core is self.core:
+                return self.box == other.box
+            other = other.value()
+        return self.value() == other
+
+    def __getitem__(self, i):
+        return self.value()[i]
 
 
 def box_print(shape):
-    """The box part of `fingerprint`: the only part that moving a shape changes."""
+    """The box part of a `Fingerprint`: the only part that moving a shape changes."""
     bb = shape.BoundBox
     return tuple(round(v, 5) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
 
@@ -4320,6 +4391,17 @@ def _jsonable(value):
 
 
 # ---- GuiDocument.xml: colours and visibility, which a headless FreeCAD neither reads nor writes ----
+
+def document_object_count(path):
+    """The objects an .FCStd file lists (its Document.xml's <Objects Count>), or None."""
+    try:
+        with zipfile.ZipFile(path) as z, z.open("Document.xml") as f:
+            head = f.read(1 << 20).decode("utf-8", "replace")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    m = re.search(r'<Objects\s+Count="(\d+)"', head)
+    return int(m.group(1)) if m else None
+
 
 def read_gui_document(path):
     """(per view provider settings, {zip entry: bytes} of GuiDocument.xml and the files it names)."""

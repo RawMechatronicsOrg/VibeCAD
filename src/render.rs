@@ -464,8 +464,8 @@ fn fs_bg(v: BgOut) -> @location(0) vec4<f32> {
         let c = u.bg.rgb * (1.0 + 0.12 * clamp(v.t, 0.0, 1.0)) * vignette * (1.0 + 0.10 * blotch);
         return vec4<f32>(clamp(c * paper(v.clip.xy), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
-    let c = mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0));
-    return vec4<f32>(clamp(c * paper(v.clip.xy), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // Plain, as Fusion's canvas is: no paper grain under the parts.
+    return vec4<f32>(mix(u.bg.rgb, bg_top(), clamp(v.t, 0.0, 1.0)), 1.0);
 }
 
 // The ground grid: a square on z = 0 around the origin, drawn per pixel. Minor and major lines,
