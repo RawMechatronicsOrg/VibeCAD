@@ -9,7 +9,9 @@ model tree, hides what is selected, or shows it again, as in Fusion (FreeCAD's o
 same); it takes V from FreeCAD's "V, ..." view shortcuts there.
 
 FreeCAD's navigation style runs below it and still has the wheel, the keys and whatever this
-leaves alone: the left button while a sketch is open for editing, where it draws and drags.
+leaves alone: the left button while a sketch is open for editing, where it draws and drags, and
+a left press on one of FreeCAD's own handles (a Coin dragger: the arrows and rings of Transform,
+of a placement or a datum), which then drags the handle.
 The same turn rates as the window's camera (src/camera.rs), so a hand moves both alike.
 
 On by default; the "VibeCAD navigation" command in the View menu turns it off and on, kept in
@@ -165,6 +167,7 @@ class Navigation(QtCore.QObject):
         self._drag = None
         self._replaying = False
         self._swallow_release = False
+        self._pick_failed = False
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
         if mdi is not None:
             mdi.subWindowActivated.connect(lambda _w: self.attach())
@@ -205,6 +208,37 @@ class Navigation(QtCore.QObject):
         vp = gui_doc.getInEdit() if gui_doc is not None else None
         obj = getattr(vp, "Object", None)
         return obj is not None and obj.isDerivedFrom("Sketcher::SketchObject")
+
+    def _on_handle(self, view, widget, pos):
+        """One of FreeCAD's handles is the nearest thing under the pointer, as FreeCAD itself
+        picks it: a node of the picked path is a Coin dragger. A pick that fails counts as no
+        handle, said once in the report view, so the left button still orbits."""
+        try:
+            return self._pick_handle(view, widget, pos)
+        except Exception as e:
+            if not self._pick_failed:
+                self._pick_failed = True
+                FreeCAD.Console.PrintWarning("VibeCAD navigation: cannot pick handles: %s\n" % core.error_text(e))
+            return False
+
+    def _pick_handle(self, view, widget, pos):
+        from pivy import coin
+        viewer = view.getViewer()
+        rm = viewer.getSoRenderManager()
+        ratio = widget.devicePixelRatioF()
+        pick = coin.SoRayPickAction(rm.getViewportRegion())
+        pick.setPoint(coin.SbVec2s(int(pos.x() * ratio), int((widget.height() - pos.y()) * ratio)))
+        try:
+            pick.setRadius(float(viewer.getPickRadius()))
+        except Exception:
+            pass
+        pick.apply(rm.getSceneGraph())
+        point = pick.getPickedPoint()
+        if point is None:
+            return False
+        path = point.getPath()
+        dragger = coin.SoDragger.getClassTypeId()
+        return any(path.getNode(i).isOfType(dragger) for i in range(path.getLength()))
 
     def _replay(self, widget, drag):
         """The click the drag did not become, given to FreeCAD as it came."""
@@ -282,9 +316,10 @@ class Navigation(QtCore.QObject):
             return True  # a second button during a drag changes nothing
         if not enabled() or ev.button() not in _BUTTONS:
             return False
-        if ev.button() == Qt.MouseButton.LeftButton and self._sketching(doc_name):
-            return False
         shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if ev.button() == Qt.MouseButton.LeftButton and (
+                self._sketching(doc_name) or (not shift and self._on_handle(view, obj, ev.position()))):
+            return False
         self._drag = _Drag(view, obj, ev.button(), ev.position(), shift)
         return True
 
