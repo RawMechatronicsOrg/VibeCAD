@@ -22,6 +22,7 @@ use crate::ui_chrome::{self, Action, CubeAction, RibbonState, ScanRibbon, Sketch
 use crate::update;
 use crate::worker::{Body, Event, Part, Progress, Worker};
 
+mod file_watch;
 mod handles;
 mod scan_edit;
 mod scans;
@@ -31,6 +32,8 @@ mod validation;
 #[derive(Clone)]
 enum Pending {
     Open(PathBuf),
+    /// The document's file read again: another program changed it.
+    Reload(PathBuf),
     /// The document of the FreeCAD this view is a tab of.
     Attach,
     Tree,
@@ -267,6 +270,8 @@ pub struct App {
     scans: scans::Scans,
     /// Only the 3D view, of the document open in the FreeCAD this window draws a tab of.
     attached: Option<attached::Tab>,
+    /// Tells when another program, FreeCAD most often, writes the document's file.
+    file_watch: file_watch::FileWatch,
 }
 
 impl App {
@@ -362,6 +367,10 @@ impl App {
             validation: validation::Validation::new(s.show_check),
             sketch: None,
             scans: scans::Scans::new(s.scan_display),
+            file_watch: {
+                let c = cc.egui_ctx.clone();
+                file_watch::FileWatch::start(move || c.request_repaint())
+            },
             update: if SelfTest::from_env().is_some() || in_freecad {
                 update::Check::default()
             } else {
@@ -435,6 +444,39 @@ impl App {
         self.opened_at = Some(Instant::now());
         let arg = json!({ "path": path.to_string_lossy() });
         self.request("open", arg, Pending::Open(path))
+    }
+
+    /// Read the document's file again when another program wrote it, unless that would lose
+    /// edits made here and the person keeps them. It waits for whatever the window is
+    /// writing or reading to finish: its own save, an open, an edit, an agent's call.
+    fn reload_if_changed_on_disk(&mut self) {
+        let writing = self.pending.values().any(|p| {
+            matches!(p, Pending::Open(_) | Pending::Reload(_) | Pending::Save(_) | Pending::Edit | Pending::Create | Pending::SketchEdit(_) | Pending::ScanMask { .. })
+        });
+        if writing || !self.agent_jobs.is_empty() || !self.file_watch.take_change() {
+            return;
+        }
+        let Some(path) = self.doc_path.clone() else { return };
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        if self.modified {
+            let reload = rfd::MessageDialog::new()
+                .set_title("VibeCAD")
+                .set_description(format!(
+                    "{name} was changed by another program. Load it again and lose the edits not saved here?"
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .set_level(rfd::MessageLevel::Warning)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if !reload {
+                self.info = Some(format!("{name} changed on disk; saving here replaces that version"));
+                return;
+            }
+        }
+        self.info = Some(format!("{name} changed on disk: loading it again"));
+        self.opened_at = Some(Instant::now());
+        let arg = json!({ "path": path.to_string_lossy(), "reload": true });
+        self.request("open", arg, Pending::Reload(path));
     }
 
     fn open_dialog(&mut self) {
@@ -717,6 +759,10 @@ impl App {
                     match r.result {
                         Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_) | Pending::Preview(..)) => self.on_geometry_error(&kind),
                         Err(e) => {
+                            if matches!(kind, Pending::Save(_)) {
+                                // A failed save may have written part of a file.
+                                self.file_watch.watch(self.doc_path.as_deref());
+                            }
                             if let Pending::ScanMask { obj, file } = &kind {
                                 self.scan_mask_done(obj, file.as_deref());
                             }
@@ -749,14 +795,19 @@ impl App {
         let Body::Json(v) = body;
         {
             match kind {
-                kind @ (Pending::Open(_) | Pending::Attach) => {
+                kind @ (Pending::Open(_) | Pending::Reload(_) | Pending::Attach) => {
                     self.sketch = None;
                     self.validation.clear();
                     self.doc_label = v["label"].as_str().map(str::to_string);
+                    // A reload keeps the view where the person left it.
+                    let fit = !matches!(kind, Pending::Reload(_));
                     self.doc_path = match kind {
-                        Pending::Open(path) => Some(path),
+                        Pending::Open(path) | Pending::Reload(path) => Some(path),
                         _ => v["path"].as_str().map(PathBuf::from),
                     };
+                    // A FreeCAD tab shows FreeCAD's own document, which needs no watching.
+                    let watched = if self.attached.is_some() { None } else { self.doc_path.as_deref() };
+                    self.file_watch.watch(watched);
                     self.selection = None;
                     self.props = None;
                     self.scene = None;
@@ -766,7 +817,7 @@ impl App {
                     let title = format!("VibeCAD — {}", self.doc_label.as_deref().unwrap_or(""));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                     self.request("tree", json!({}), Pending::Tree);
-                    self.request("scene", json!({}), Pending::Scene { fit: true });
+                    self.request("scene", json!({}), Pending::Scene { fit });
                 }
                 Pending::Tree => self.on_tree(&v),
                 Pending::Props => {
@@ -814,6 +865,8 @@ impl App {
                     }
                 }
                 Pending::Save(path) => {
+                    // Its own save is not another program's change.
+                    self.file_watch.watch(Some(&path));
                     self.doc_path = Some(path);
                     self.modified = false;
                     let restored = v["gui_entries_restored"].as_array().map_or(0, Vec::len);
@@ -3019,6 +3072,7 @@ impl eframe::App for App {
             return;
         }
         self.agent_calls(&ctx);
+        self.reload_if_changed_on_disk();
         self.shortcuts(&ctx);
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").resizable(false).show(ui, |ui| self.status_panel(ui));

@@ -1760,6 +1760,10 @@ class Worker(Modelling):
 
     def cmd_open(self, req):
         path = req["path"]
+        if req.get("reload") and self.doc is not None:
+            # Another program wrote the file: FreeCAD would hand back the document it holds,
+            # so close that one and read the file again.
+            self._close()
         new = FreeCAD.openDocument(path)  # raises on a bad file; the open document stays
         # Opening the open document again keeps it as it is, edits included.
         still_edited = self.edited and self.doc is not None and self.doc.Name == new.Name
