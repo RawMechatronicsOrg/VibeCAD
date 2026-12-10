@@ -284,8 +284,8 @@ fn studio(srgb: vec3<f32>, n: vec3<f32>, v: vec3<f32>, world: vec3<f32>, px: vec
     return tonemap(key + head + ambient);
 }
 
-// The floor under the scene in studio light: only the shadows and occlusion on it, over the
-// background, fading out toward its rim.
+// The floor under the scene in studio light, on the ground grid's plane unless the scene reaches
+// below it: only the shadows and occlusion on it, over the background, fading out toward its rim.
 struct FOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) p: vec2<f32>,
@@ -1051,15 +1051,19 @@ struct StudioLight {
     /// One texel of the map, in mm.
     texel: f32,
     /// Centre x, y, height and radius of the floor: under the scene, as far out as its shadows.
+    /// Its height is the grid's, z = 0, or the scene's bottom when that is lower.
     floor: [f32; 4],
 }
 
 impl StudioLight {
     /// For a scene within `lo`..`hi`, lit from `key` (toward the light), on a map `size` texels
     /// across. The map covers the scene and where its shadows fall on the floor.
+    ///
+    /// The floor is the ground grid's plane, z = 0, so a part above it casts its shadow on the
+    /// grid; a part reaching below it stands on a floor at its own bottom instead.
     fn around(lo: Vec3, hi: Vec3, key: Vec3, size: u32) -> StudioLight {
         let key = key.normalize();
-        let floor_z = lo.z;
+        let floor_z = lo.z.min(0.0);
         let corners: Vec<Vec3> = (0..8)
             .map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
             .collect();
@@ -2996,12 +3000,14 @@ mod tests {
             let c = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
             assert!(inside(c), "corner {c}");
             // where the corner's shadow falls on the floor, and the floor itself
-            let shadow = c - key * ((c.z - lo.z) / key.z);
+            let shadow = c - key * ((c.z - l.floor[2]) / key.z);
             assert!(inside(shadow), "shadow {shadow}");
             assert!((shadow.truncate() - Vec2::new(l.floor[0], l.floor[1])).length() < l.floor[3]);
         }
-        // the floor lies under the scene; the nearer of two points along the light is lit
-        assert_eq!(l.floor[2], lo.z);
+        // the floor is the grid's plane under a scene above it, the scene's bottom under one
+        // reaching below it; the nearer of two points along the light is lit
+        assert_eq!(l.floor[2], 0.0);
+        assert_eq!(StudioLight::around(lo - Vec3::Z * 30.0, hi, KEY_DIR, 4096).floor[2], lo.z - 30.0);
         let top = Vec3::new(80.0, 35.0, 200.0);
         let depth = |p: Vec3| (l.shadow_proj * p.extend(1.0)).z;
         assert!(depth(top + key * 10.0) < depth(top));
