@@ -1677,14 +1677,14 @@ impl App {
             self.hover(ui, &resp, rect);
         }
 
-        let f = self.frame(size, self.background(ui.visuals().dark_mode));
+        let mut f = self.frame(size, self.background(ui.visuals().dark_mode));
+        if let Some(grid) = f.grid {
+            f.labels = ui_chrome::ground_labels(&ui.painter_at(rect), grid, rect, f.view_proj, f.forward);
+        }
         self.renderer.render(size, &f);
         if let Some(tex) = self.renderer.texture_id {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter().image(tex, rect, uv, Color32::WHITE);
-        }
-        if let Some(grid) = f.grid {
-            ui_chrome::ground_labels(&ui.painter_at(rect), grid, rect, f.view_proj, f.forward);
         }
         self.paint_planes(&ui.painter_at(rect), rect, f.view_proj);
         self.paint_handles(&ui.painter_at(rect), rect, f.view_proj);
@@ -2542,6 +2542,7 @@ impl App {
             palette: self.palette,
             background,
             grid,
+            labels: Vec::new(),
             clouds: self.scan_draws(),
             scan_display: self.scans.display,
             studio: self.studio_light,

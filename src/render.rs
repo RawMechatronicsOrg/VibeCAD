@@ -529,6 +529,33 @@ fn fs_grid(v: GOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c, a);
 }
 
+// The grid's scale: text lying on the ground, its glyphs from egui's font atlas. Tested against
+// the depth like the grid, so a part standing in front of a number hides it.
+@group(3) @binding(0) var label_atlas: texture_2d<f32>;
+@group(3) @binding(1) var label_sampler: sampler;
+
+struct LOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_label(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> LOut {
+    var o: LOut;
+    o.clip = u.view_proj * vec4<f32>(p, 1.0);
+    o.uv = uv;
+    o.color = color;
+    return o;
+}
+
+@fragment
+fn fs_label(v: LOut) -> @location(0) vec4<f32> {
+    // egui's colours are premultiplied and the glyph's coverage is the atlas's alpha.
+    let a = v.color.a * textureSample(label_atlas, label_sampler, v.uv).a;
+    return vec4<f32>(v.color.rgb / max(v.color.a, 1e-4), a);
+}
+
 struct EOut {
     @builtin(position) clip: vec4<f32>,
     // Signed distance from the centre line, in pixels.
@@ -992,6 +1019,16 @@ struct GpuInstance {
     finish: u32,
 }
 
+/// A corner of a glyph of the grid's scale: a point on the ground, where it is in egui's font
+/// atlas (0 to 1) and egui's colour; three per triangle.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
+pub struct LabelVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
 /// How an instance's triangles are drawn; also the order of the draws.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Sides {
@@ -1323,6 +1360,12 @@ pub struct Renderer {
     clouds: HashMap<u64, GpuCloud>,
     background_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    label_pipeline: wgpu::RenderPipeline,
+    /// Group 3 of `label_pipeline`: egui's font atlas and a sampler.
+    label_layout: wgpu::BindGroupLayout,
+    label_sampler: wgpu::Sampler,
+    /// The scale's triangles, grown when a frame has more.
+    label_buf: Option<wgpu::Buffer>,
     studio: Studio,
     /// A unit cube, `[0, 1]³`, for the boxes.
     cube: wgpu::Buffer,
@@ -1355,6 +1398,8 @@ pub struct Frame {
     /// The colour at the bottom of the view; the top is near white.
     pub background: [f64; 3],
     pub grid: Option<GroundGrid>,
+    /// The grid's scale, drawn with it.
+    pub labels: Vec<LabelVertex>,
     pub clouds: Vec<CloudDraw>,
     pub scan_display: ScanDisplay,
     /// Shadows, ambient occlusion and materials; off, the plain shading.
@@ -1599,6 +1644,47 @@ impl Renderer {
             depth_write: false,
             samples,
         });
+        // The scale lies on the grid's plane and is pushed back the same way.
+        let label_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vibecad scale atlas"),
+            entries: &[
+                fragment_texture(0, wgpu::TextureSampleType::Float { filterable: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let label_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4];
+        let label_pipeline = pipeline(PipelineDesc {
+            layout: &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vibecad scale layout"),
+                bind_group_layouts: &[Some(&bind_layout), None, None, Some(&label_layout)],
+                immediate_size: 0,
+            }),
+            label: "ground grid scale",
+            vs: "vs_label",
+            fs: "fs_label",
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<LabelVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &label_attrs,
+            })],
+            targets: &edge_target,
+            primitive: triangles((None, wgpu::FrontFace::Ccw)),
+            bias: wgpu::DepthBiasState { constant: 8, slope_scale: 3.0, clamp: 0.0 },
+            compare: wgpu::CompareFunction::Less,
+            depth_write: false,
+            samples,
+        });
+        let label_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vibecad scale sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
 
         // The studio light. Its floor blends its shadows over the background like the grid, and
         // lies under the faces the same way.
@@ -1836,6 +1922,10 @@ impl Renderer {
             clouds: HashMap::new(),
             background_pipeline,
             grid_pipeline,
+            label_pipeline,
+            label_layout,
+            label_sampler,
+            label_buf: None,
             studio: Studio {
                 normal_pipelines,
                 floor_pipeline,
@@ -2314,6 +2404,34 @@ impl Renderer {
         }
     }
 
+    /// Upload the scale's triangles; the bind group of egui's font atlas to draw them with, or
+    /// None when there is nothing to draw or egui has no atlas yet.
+    fn prepare_labels(&mut self, labels: &[LabelVertex]) -> Option<wgpu::BindGroup> {
+        if labels.is_empty() {
+            return None;
+        }
+        // egui replaces its atlas when it grows, so ask for it every frame.
+        let atlas = self.egui_renderer.read().texture(&egui::TextureId::default())?.texture.clone()?;
+        let bytes: &[u8] = bytemuck::cast_slice(labels);
+        if self.label_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            self.label_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vibecad scale"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        self.queue.write_buffer(self.label_buf.as_ref()?, 0, bytes);
+        Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vibecad scale atlas"),
+            layout: &self.label_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.label_sampler) },
+            ],
+        }))
+    }
+
     fn bind(&self, colors: &wgpu::Buffer, edges: &wgpu::Buffer) -> wgpu::BindGroup {
         bind_group(&self.device, &self.bind_layout, &self.ubuf, colors, edges)
     }
@@ -2581,6 +2699,8 @@ impl Renderer {
             self.draw_shadow_map(&mut enc);
             self.draw_occlusion(&mut enc, floor.is_some());
         }
+        let show_grid = f.grid.is_some() && (self.scene.is_some() || !f.clouds.is_empty());
+        let labels = if show_grid { self.prepare_labels(&f.labels) } else { None };
         let t = self.targets.as_ref().unwrap();
         {
             let [r, g, b] = f.background;
@@ -2627,10 +2747,17 @@ impl Renderer {
                 pass.set_bind_group(2, &t.light_bind, &[]);
                 pass.draw(0..6, 0..1);
             }
-            if f.grid.is_some() && (self.scene.is_some() || !f.clouds.is_empty()) {
+            if show_grid {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.base_bind, &[]);
                 pass.draw(0..6, 0..1);
+            }
+            if let (Some(atlas), Some(buf)) = (&labels, &self.label_buf) {
+                pass.set_pipeline(&self.label_pipeline);
+                pass.set_bind_group(0, &self.base_bind, &[]);
+                pass.set_bind_group(3, atlas, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..f.labels.len() as u32, 0..1);
             }
             if let Some(s) = self.scene.as_ref() {
                 if (f.show_edges || f.blueprint) && !s.runs.is_empty() {

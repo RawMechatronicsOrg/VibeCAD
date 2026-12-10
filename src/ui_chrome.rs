@@ -1172,40 +1172,51 @@ fn paint_triad(painter: &egui::Painter, cv: &CubeView, origin: Pos2, dark: bool)
 const LABEL_FONT: egui::FontId = egui::FontId::proportional(14.0);
 
 /// `text` lying in a plane in 3D, centred on `center`, reading along `u` with its top towards
-/// `w`, `k` world units per text point. Every vertex of the glyph mesh is projected on its own,
-/// so the text follows the plane in any projection. Drawn twice, half a point apart, for a
-/// bolder weight than the default font has. Nothing is drawn if a point does not project.
+/// `w`, `k` world units per text point: the glyphs' triangles, as (point, place in the font atlas
+/// from 0 to 1, colour) and indices. Laid out twice, half a point apart, for a bolder weight
+/// than the default font has.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_text_on_plane(painter: &egui::Painter, text: &str, font: &egui::FontId, center: Vec3, u: Vec3, w: Vec3, k: f32, project: &dyn Fn(Vec3) -> Option<Pos2>, color: Color32) {
+fn text_on_plane(painter: &egui::Painter, text: &str, font: &egui::FontId, center: Vec3, u: Vec3, w: Vec3, k: f32, color: Color32) -> (Vec<(Vec3, Pos2, Color32)>, Vec<u32>) {
     let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
     let [aw, ah] = painter.fonts(|f| f.font_image_size());
     let size = galley.size();
-    let mut mesh = egui::epaint::Mesh::default();
+    let (mut corners, mut indices) = (Vec::new(), Vec::new());
     for dx in [-0.35f32, 0.35] {
         for placed in &galley.rows {
             let rm = &placed.row.visuals.mesh;
-            let base = mesh.vertices.len() as u32;
+            let base = corners.len() as u32;
             for vtx in &rm.vertices {
                 let x = placed.pos.x + vtx.pos.x - size.x * 0.5 + dx;
                 let y = placed.pos.y + vtx.pos.y - size.y * 0.5;
-                let Some(pos) = project(center + u * (x * k) - w * (y * k)) else { return };
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos,
-                    uv: pos2(vtx.uv.x / aw as f32, vtx.uv.y / ah as f32),
-                    // The galley is laid out in `color` already; keep each vertex's own colour.
-                    color: vtx.color,
-                });
+                // The galley is laid out in `color` already; keep each vertex's own colour.
+                corners.push((center + u * (x * k) - w * (y * k), pos2(vtx.uv.x / aw as f32, vtx.uv.y / ah as f32), vtx.color));
             }
-            mesh.indices.extend(rm.indices.iter().map(|i| base + i));
+            indices.extend(rm.indices.iter().map(|i| base + i));
         }
     }
+    (corners, indices)
+}
+
+/// `text_on_plane` painted: every vertex of the glyph mesh is projected on its own, so the text
+/// follows the plane in any projection. Nothing is drawn if a point does not project.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_text_on_plane(painter: &egui::Painter, text: &str, font: &egui::FontId, center: Vec3, u: Vec3, w: Vec3, k: f32, project: &dyn Fn(Vec3) -> Option<Pos2>, color: Color32) {
+    let (corners, indices) = text_on_plane(painter, text, font, center, u, w, k, color);
+    let mut mesh = egui::epaint::Mesh::default();
+    for (p, uv, color) in corners {
+        let Some(pos) = project(p) else { return };
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+    }
+    mesh.indices = indices;
     painter.add(egui::Shape::mesh(mesh));
 }
 
 /// The scale of the ground grid: the distance from the origin at every major line, along the
 /// two edges of the square farthest from the camera, lying on the ground and reading outward.
 /// About 11 pixels high wherever they are; every second or fourth one when they would crowd.
-pub fn ground_labels(painter: &egui::Painter, grid: crate::render::GroundGrid, view: Rect, view_proj: glam::Mat4, forward: Vec3) {
+/// The glyphs' triangles, for the renderer to draw with the grid behind whatever stands in
+/// front of them; `painter` lays the text out.
+pub fn ground_labels(painter: &egui::Painter, grid: crate::render::GroundGrid, view: Rect, view_proj: glam::Mat4, forward: Vec3) -> Vec<crate::render::LabelVertex> {
     let project = |p: Vec3| -> Option<Pos2> {
         let c = view_proj * p.extend(1.0);
         (c.w > 1e-6).then(|| {
@@ -1219,6 +1230,7 @@ pub fn ground_labels(painter: &egui::Painter, grid: crate::render::GroundGrid, v
     edges.sort_by(|a, b| (b.0 * h).dot(forward).total_cmp(&(a.0 * h).dot(forward)));
     let color = Color32::from_gray(105);
     let ticks = (grid.half / grid.major).round() as i32;
+    let mut triangles = Vec::new();
     for (out, along) in edges.into_iter().take(2) {
         // Screen pixels per world unit at the middle of this edge, along the edge (where the
         // labels stack) and across it (the way they read).
@@ -1253,9 +1265,14 @@ pub fn ground_labels(painter: &egui::Painter, grid: crate::render::GroundGrid, v
             if !project(at).is_some_and(|p| view.expand(60.0).contains(p)) {
                 continue;
             }
-            paint_text_on_plane(painter, &text, &LABEL_FONT, at, u, w, k, &project, color);
+            let (corners, indices) = text_on_plane(painter, &text, &LABEL_FONT, at, u, w, k, color);
+            triangles.extend(indices.into_iter().map(|i| {
+                let (p, uv, c) = corners[i as usize];
+                crate::render::LabelVertex { pos: p.to_array(), uv: [uv.x, uv.y], color: c.to_array() }
+            }));
         }
     }
+    triangles
 }
 
 /// Whether `p` is inside the convex polygon `poly`, whichever way round its points go.
