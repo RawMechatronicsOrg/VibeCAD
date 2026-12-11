@@ -89,7 +89,7 @@ struct VOut {
     @location(0) normal: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) face: u32,
-    @location(3) @interpolate(flat) inst: u32,
+    @location(3) @interpolate(flat) lit: u32,
     @location(4) world: vec3<f32>,
     @location(5) @interpolate(flat) finish: u32,
 };
@@ -116,7 +116,7 @@ fn vs_face(v: VIn, i: Inst) -> VOut {
         o.color = unpack4x8unorm(i.ids.z);
     }
     o.face = face + 1u;
-    o.inst = i.ids.x;
+    o.lit = i.ids.w;
     o.world = world.xyz / world.w;
     o.finish = i.finish;
     return o;
@@ -140,7 +140,7 @@ fn fs_face(v: VOut) -> @location(0) vec4<f32> {
     if (u.opts.w != 0u) {
         let to_eye = view_dir(v.world);
         var c = blueprint_face(facing_normal(v, to_eye), to_eye, v.clip.xy);
-        if (v.inst == u.sel.y && v.inst != 0u) {
+        if (v.lit != 0u) {
             c = mix(c, vec3<f32>(0.45, 0.85, 1.00), 0.30);
         }
         if (v.face == u.sel.x && v.face != 0u) {
@@ -149,7 +149,7 @@ fn fs_face(v: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(c, 1.0);
     }
     var base = v.color.rgb;
-    if (v.inst == u.sel.y && v.inst != 0u) {
+    if (v.lit != 0u) {
         base = mix(base, vec3<f32>(0.35, 0.85, 0.45), 0.35);
     }
     if (v.face == u.sel.x && v.face != 0u) {
@@ -362,7 +362,7 @@ struct BOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) inst: u32,
+    @location(2) @interpolate(flat) lit: u32,
 };
 
 @vertex
@@ -374,7 +374,7 @@ fn vs_box(v: BIn, i: Inst) -> BOut {
     if (u.opts.y != 0u && i.ids.z != 0u) {
         o.color = unpack4x8unorm(i.ids.z);
     }
-    o.inst = i.ids.x;
+    o.lit = i.ids.w;
     return o;
 }
 
@@ -382,7 +382,7 @@ fn vs_box(v: BIn, i: Inst) -> BOut {
 fn fs_box(v: BOut) -> @location(0) vec4<f32> {
     let n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(v.normal), dot(v.normal, v.normal) > 1e-20);
     var base = v.color.rgb;
-    if (v.inst == u.sel.y && v.inst != 0u) {
+    if (v.lit != 0u) {
         base = mix(base, vec3<f32>(0.35, 0.85, 0.45), 0.5);
     }
     return vec4<f32>(base * (0.55 + 0.45 * abs(dot(n, u.light.xyz))), 0.35);
@@ -560,7 +560,7 @@ struct EOut {
     @builtin(position) clip: vec4<f32>,
     // Signed distance from the centre line, in pixels.
     @location(0) @interpolate(linear) across: f32,
-    @location(1) @interpolate(flat) inst: u32,
+    @location(1) @interpolate(flat) lit: u32,
 };
 
 fn edge_point(i: u32) -> vec3<f32> {
@@ -584,7 +584,7 @@ fn toward_eye(c: vec4<f32>, px: f32) -> vec4<f32> {
 @vertex
 fn vs_edge(@builtin(vertex_index) vi: u32, i: Inst) -> EOut {
     var o: EOut;
-    o.inst = i.ids.x;
+    o.lit = i.ids.w;
     o.across = 0.0;
     let seg = vi / 6u;
     let k = vi % 6u;
@@ -630,12 +630,12 @@ fn vs_edge(@builtin(vertex_index) vi: u32, i: Inst) -> EOut {
 fn fs_edge(v: EOut) -> @location(0) vec4<f32> {
     let alpha = clamp(u.view.z * 0.5 + 0.5 - abs(v.across), 0.0, 1.0);
     if (u.opts.w != 0u) {
-        if (v.inst == u.sel.y && v.inst != 0u) {
+        if (v.lit != 0u) {
             return vec4<f32>(1.00, 0.85, 0.40, alpha);
         }
         return vec4<f32>(0.93, 0.96, 1.00, alpha * 0.92);
     }
-    if (v.inst == u.sel.y && v.inst != 0u) {
+    if (v.lit != 0u) {
         return vec4<f32>(0.10, 0.55, 0.20, alpha);
     }
     return vec4<f32>(0.06, 0.06, 0.08, alpha);
@@ -1013,7 +1013,7 @@ struct GpuInstance {
     model: [[f32; 4]; 4],
     normal: [[f32; 3]; 3],
     /// 1-based instance id, the faces of the instances before it, the palette colour (RGBA8,
-    /// 0 when the object has colours of its own), padding.
+    /// 0 when the object has colours of its own), 1 when the selection lights it (set each frame).
     ids: [u32; 4],
     /// The appearance's specular colour and shininess (RGBA8), 0 for FreeCAD's default finish.
     finish: u32,
@@ -1389,7 +1389,8 @@ pub struct Frame {
     pub view_proj: Mat4,
     pub forward: glam::Vec3,
     pub selected_face: u32,
-    pub selected_instance: u32,
+    /// The instances the selection lights, sorted (1-based ids).
+    pub selected_instances: Vec<u32>,
     pub show_edges: bool,
     /// In pixels.
     pub edge_width: f32,
@@ -2624,7 +2625,7 @@ impl Renderer {
     }
 
     /// Keep the instances whose box is in view, packed into the instance buffer in runs.
-    fn cull(&mut self, view_proj: Mat4) {
+    fn cull(&mut self, view_proj: Mat4, selected: &[u32]) {
         let Some(s) = self.scene.as_mut() else { return };
         let frustum = Frustum::new(view_proj);
         s.visible.clear();
@@ -2638,12 +2639,12 @@ impl Renderer {
                 Some(r) if r.mesh == it.mesh && r.sides == it.sides => r.instances.end = n + 1,
                 _ => s.runs.push(Run { chunk: it.chunk, mesh: it.mesh, sides: it.sides, instances: n..n + 1 }),
             }
-            s.visible.push(it.gpu);
+            s.visible.push(lit(it.gpu, selected));
         }
         let first_box = s.visible.len() as u32;
         for b in s.boxes.iter().flatten() {
             if frustum.intersects(b.lo, b.hi) {
-                s.visible.push(b.gpu);
+                s.visible.push(lit(b.gpu, selected));
             }
         }
         s.box_range = first_box..s.visible.len() as u32;
@@ -2665,7 +2666,7 @@ impl Renderer {
         self.ensure_targets(size);
         self.stats.drawn_instances = 0;
         self.stats.drawn_triangles = 0;
-        self.cull(f.view_proj);
+        self.cull(f.view_proj, &f.selected_instances);
         self.upload_clouds();
         self.prepare_clouds(f, size);
         // The studio light needs meshes to light; until one is here the plain shading draws.
@@ -2675,7 +2676,7 @@ impl Renderer {
         let u = Uniforms {
             view_proj: f.view_proj.to_cols_array_2d(),
             light: [f.forward.x, f.forward.y, f.forward.z, 0.0],
-            sel: [f.selected_face, f.selected_instance, 0, 0],
+            sel: [f.selected_face, 0, 0, 0],
             view: [size.0 as f32, size.1 as f32, f.edge_width.clamp(0.5, 8.0), 0.0],
             opts: [0, f.palette as u32, light.is_some() as u32, f.blueprint as u32],
             grid: f.grid.map_or([0.0; 4], |g| [g.half, g.major, g.minor, 1.0]),
@@ -2986,6 +2987,12 @@ fn bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, ubuf: &wgpu::Buf
 }
 
 /// The instance record for a placement: model matrix, normal matrix, ids, finish.
+/// The instance marked as lit when the selection holds it.
+fn lit(mut g: GpuInstance, selected: &[u32]) -> GpuInstance {
+    g.ids[3] = selected.binary_search(&g.ids[0]).is_ok() as u32;
+    g
+}
+
 fn gpu_instance(model: Mat4, ids: [u32; 4], finish: u32) -> GpuInstance {
     let n = Mat3::from_mat4(model);
     let normal = if n.determinant().abs() > 1e-20 { n.inverse().transpose() } else { n };

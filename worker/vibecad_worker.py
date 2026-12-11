@@ -2052,14 +2052,18 @@ class Worker(Modelling):
                 if name not in omit and members and all(m in omit for m in members):
                     omit.add(name)
                     changed = True
-        # As in FreeCAD's own tree, a feature built from sketches holds them: a Pad shows the
-        # sketch it extrudes under it, not beside it in the Body.
+        # As in FreeCAD's own tree, a feature holds what it is built from: a Pad shows the
+        # sketch it extrudes under it, not beside it in the Body, and a Cut its base and tool.
+        # A shape is taken from where it sits only for a feature beside it (in the same group,
+        # or both at the top), so no part leaves its assembly component.
+        parent = {c: name for name, members in groups.items() for c in members}
         claimed = {}
         for o in objects:
-            for sketch in _profiles(o):
-                if sketch.Name in groups and sketch.Name not in claimed and sketch.Name not in omit:
-                    claimed[sketch.Name] = o.Name
-                    groups[o.Name].append(sketch.Name)
+            made_of = _profiles(o) + [x for x in _inputs(o) if parent.get(x.Name) == parent.get(o.Name)]
+            for part in made_of:
+                if part.Name in groups and part.Name != o.Name and part.Name not in claimed and part.Name not in omit:
+                    claimed[part.Name] = o.Name
+                    groups[o.Name].append(part.Name)
         in_group = set()
         nodes = []
         planes = self._shown_planes()
@@ -2345,10 +2349,12 @@ class Worker(Modelling):
         return {"dry_run": True, "trial": tid, "state_before": last["id"], "changed_bodies": changed, "bodies": bodies}
 
     def cmd_set_visible(self, req):
-        """Visibility belongs to the drawing, as in FreeCAD's GUI: not an undoable model edit."""
-        obj = self._obj(req["obj"])
-        self.gui.setdefault(obj.Name, {})["visible"] = bool(req["visible"])
-        self.vis_changes[obj.Name] = bool(req["visible"])
+        """Show or hide "obj", or every object of "objs". Visibility belongs to the drawing, as in
+        FreeCAD's GUI: not an undoable model edit."""
+        objs = [self._obj(name) for name in req.get("objs") or [req["obj"]]]
+        for obj in objs:
+            self.gui.setdefault(obj.Name, {})["visible"] = bool(req["visible"])
+            self.vis_changes[obj.Name] = bool(req["visible"])
         return {}
 
     def cmd_set_tip(self, req):
@@ -4433,6 +4439,24 @@ def _profiles(o):
     if "Sections" in o.PropertiesList:
         links.extend(v[0] if isinstance(v, tuple) else v for v in (o.Sections or []))
     return [x for x in links if x is not None and hasattr(x, "TypeId") and x.isDerivedFrom("Part::Part2DObject")]
+
+
+def _linked_objects(v):
+    """The objects a link property holds: a Link, a LinkSub (object, subs), or lists of them."""
+    if isinstance(v, tuple) and v and hasattr(v[0], "TypeId"):
+        return [v[0]]
+    if isinstance(v, (list, tuple)):
+        return [y for x in v for y in _linked_objects(x)]
+    return [v] if hasattr(v, "TypeId") else []
+
+
+def _inputs(o):
+    """The shapes a Part workbench feature is made from: a Cut's base and tool, a fusion's or
+    common's shapes, a compound's links, an extrusion's, fillet's or mirror's source."""
+    if not o.TypeId.startswith("Part::"):
+        return []
+    return [x for prop in ("Base", "Tool", "Shapes", "Links", "Source")
+            if prop in o.PropertiesList for x in _linked_objects(getattr(o, prop, None))]
 
 
 def _tip(o):

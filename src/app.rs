@@ -185,9 +185,70 @@ impl Tree {
     }
 }
 
+/// An assembly's component: a click in the view selects it whole, and it can be made the
+/// active one to pick inside it. Folders (`App::DocumentObjectGroup`) only sort the tree.
+fn is_component(kind: &str) -> bool {
+    matches!(kind, "App::Part" | "Assembly::AssemblyObject")
+}
+
+impl Tree {
+    /// What a click in the view on `obj` selects: the outermost component that holds it inside
+    /// the `active` one (inside the whole document when none is active, or when the click is
+    /// outside it). None when no component holds it there: the object itself is selected.
+    fn component_for(&self, obj: &str, active: Option<&str>) -> Option<String> {
+        let path = self.row_path(obj)?;
+        let inside = active.and_then(|a| path.iter().position(|p| p == a)).map_or(0, |i| i + 1);
+        let holders = path.get(inside..path.len() - 1)?;
+        holders.iter().find(|p| self.nodes.get(*p).is_some_and(|n| is_component(&n.kind))).cloned()
+    }
+
+    /// The component that holds `name`'s row, if any.
+    fn parent_component(&self, name: &str) -> Option<String> {
+        let path = self.row_path(name)?;
+        path[..path.len() - 1].iter().rev().find(|p| self.nodes.get(*p).is_some_and(|n| is_component(&n.kind))).cloned()
+    }
+
+    /// The hidden components, and the hidden groups that hold a component: what makes every
+    /// component show. What a component holds keeps its own visibility.
+    fn hidden_components(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (name, node) in &self.nodes {
+            if !is_component(&node.kind) {
+                continue;
+            }
+            for p in self.row_path(name).unwrap_or_default() {
+                if self.nodes.get(&p).is_some_and(|n| !n.visible) && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// `name` and everything under it, a body's features included.
+    fn descendants<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        let (mut out, mut stack, mut seen) = (Vec::new(), vec![name], HashSet::new());
+        while let Some(n) = stack.pop() {
+            if seen.insert(n) {
+                out.push(n);
+                stack.extend(self.nodes.get(n).iter().flat_map(|node| node.children.iter().map(String::as_str)));
+            }
+        }
+        out
+    }
+}
+
 /// The id of a tree row's fold, the same at any depth, so a selection made in the view can open it.
 fn tree_fold_id(name: &str) -> egui::Id {
     egui::Id::unique(("tree", name))
+}
+
+/// Open or fold a row of the tree; rows start folded.
+fn set_fold(ctx: &egui::Context, name: &str, open: bool) {
+    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, tree_fold_id(name), false);
+    fold.set_open(open);
+    fold.store(ctx);
 }
 
 /// What picking needs from the scene shown; the vertices themselves live on the GPU. It grows
@@ -271,6 +332,9 @@ pub struct App {
     /// An object selected elsewhere than in the tree: the tree opens the groups that hold its
     /// row and scrolls to it.
     reveal: Option<String>,
+    /// The component a click in the view picks inside (see `Tree::component_for`); None is the
+    /// whole document. Made active by a double click on its row in the tree.
+    active: Option<String>,
     props: Option<Value>,
     edits: HashMap<String, EditBuf>,
     error: Option<String>,
@@ -415,6 +479,7 @@ impl App {
             scene: None,
             selection: None,
             reveal: None,
+            active: None,
             props: None,
             edits: HashMap::new(),
             error: problem,
@@ -972,6 +1037,7 @@ impl App {
                     let watched = if self.attached.is_some() { None } else { self.doc_path.as_deref() };
                     self.file_watch.watch(watched);
                     self.selection = None;
+                    self.active = None;
                     self.props = None;
                     self.scene = None;
                     self.modified = false;
@@ -1103,6 +1169,9 @@ impl App {
             });
         }
         t.build_history();
+        if self.active.as_ref().is_some_and(|a| !t.nodes.get(a).is_some_and(|n| is_component(&n.kind))) {
+            self.active = None;
+        }
         if self.selection.as_ref().is_some_and(|s| !t.nodes.contains_key(&s.obj)) {
             self.selection = None;
             self.props = None;
@@ -1511,11 +1580,29 @@ impl App {
         let mut seen = HashSet::new();
         let reveal = self.reveal.take().and_then(|obj| self.tree.row_path(&obj));
         if let Some(path) = &reveal {
-            for (depth, name) in path.iter().enumerate().take(path.len() - 1) {
-                let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tree_fold_id(name), depth == 0);
-                fold.set_open(true);
-                fold.store(ui.ctx());
+            for name in &path[..path.len() - 1] {
+                set_fold(ui.ctx(), name, true);
             }
+        }
+        if !roots.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.small_button("Collapse all").on_hover_text("Fold every group of the tree").clicked() {
+                    for (name, node) in &self.tree.nodes {
+                        if !node.children.is_empty() {
+                            set_fold(ui.ctx(), name, false);
+                        }
+                    }
+                }
+                let hidden = self.tree.hidden_components();
+                let show = ui
+                    .add_enabled(!hidden.is_empty(), egui::Button::new("Show all components").small())
+                    .on_hover_text("Show every hidden component and the groups that hold it; what is hidden inside a component stays hidden")
+                    .on_disabled_hover_text("Every component is shown");
+                if show.clicked() {
+                    actions.push(TreeAction::Show(hidden));
+                }
+            });
+            ui.separator();
         }
         let scroll_to = reveal.as_ref().and_then(|p| p.last()).map(String::as_str);
         for r in &roots {
@@ -1525,6 +1612,20 @@ impl App {
             match a {
                 TreeAction::Select(obj) => self.picked(Some(Selection { obj, sub: None, face_id: 0 })),
                 TreeAction::EditSketch(obj) => self.edit_sketch(&obj, None),
+                TreeAction::Activate(obj) => {
+                    // A second double click leaves it for the component around it.
+                    self.active = if self.active.as_deref() == Some(obj.as_str()) { self.tree.parent_component(&obj) } else { Some(obj) };
+                    let label = self.active.as_ref().and_then(|a| self.tree.nodes.get(a)).map_or("the document", |n| n.label.as_str());
+                    self.info = Some(format!("working inside {label}"));
+                }
+                TreeAction::Show(objs) => {
+                    for o in &objs {
+                        if let Some(n) = self.tree.nodes.get_mut(o) {
+                            n.visible = true;
+                        }
+                    }
+                    self.request("set_visible", json!({ "objs": objs, "visible": true }), Pending::Edit);
+                }
                 TreeAction::Visible(obj, v) => {
                     if let Some(n) = self.tree.nodes.get_mut(&obj) {
                         n.visible = v;
@@ -1548,12 +1649,21 @@ impl App {
                 actions.push(TreeAction::Visible(name.to_string(), vis));
             }
             let kind = ui_chrome::object_kind(if node.scan.is_some() { ui_chrome::SCAN } else { &node.kind });
-            let tip = format!("{}\n{}\n\n{name} · {}", node.label, kind.about, node.kind);
+            let component = is_component(&node.kind);
+            let active = self.active.as_deref() == Some(name);
+            let mut tip = format!("{}\n{}\n\n{name} · {}", node.label, kind.about, node.kind);
+            if active {
+                tip.push_str("\n\nActive: clicks in the view pick the components inside it. Double-click to leave it.");
+            } else if component {
+                tip.push_str("\n\nDouble-click to make it active and pick inside it.");
+            }
             ui_chrome::kind_badge(ui, kind.family, !node.visible).on_hover_text(&tip);
             // The label, then what the object is, smaller and greyed.
             let visuals = &ui.style().visuals;
             let label_color = if node.error {
                 Color32::LIGHT_RED
+            } else if active {
+                visuals.hyperlink_color
             } else if node.visible {
                 visuals.text_color()
             } else {
@@ -1562,8 +1672,10 @@ impl App {
             let body = egui::TextStyle::Body.resolve(ui.style());
             let mut text = egui::text::LayoutJob::default();
             text.append(&node.label, 0.0, egui::TextFormat::simple(body.clone(), label_color));
-            if !kind.name.is_empty() {
-                let small = egui::FontId::new(body.size * 0.8, body.family);
+            let small = egui::FontId::new(body.size * 0.8, body.family);
+            if active {
+                text.append("active", 6.0, egui::TextFormat::simple(small.clone(), visuals.hyperlink_color));
+            } else if !kind.name.is_empty() {
                 text.append(kind.name, 6.0, egui::TextFormat::simple(small, visuals.weak_text_color()));
             }
             // Cut long names to the panel's width; the full one is in the tooltip.
@@ -1573,6 +1685,8 @@ impl App {
             }
             if r.double_clicked() && node.kind == SKETCH {
                 actions.push(TreeAction::EditSketch(name.to_string()));
+            } else if r.double_clicked() && component {
+                actions.push(TreeAction::Activate(name.to_string()));
             } else if r.clicked() {
                 actions.push(TreeAction::Select(name.to_string()));
             }
@@ -1583,7 +1697,7 @@ impl App {
                 row(ui);
             });
         } else {
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tree_fold_id(name), depth == 0)
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tree_fold_id(name), false)
                 .show_header(ui, row)
                 .body(|ui| {
                     for c in &node.children {
@@ -2787,13 +2901,21 @@ impl App {
         Some(json!(write_bmp(&path, w, h, &rgba).is_ok().then(|| path.to_string_lossy().to_string())))
     }
 
+    /// The scene's instances the selection lights, sorted: the selected object's, or those of
+    /// everything in the selected component.
+    fn selected_instances(&self) -> Vec<u32> {
+        let (Some(sel), Some(scene)) = (&self.selection, &self.scene) else { return Vec::new() };
+        if let Some(&i) = scene.by_obj.get(&sel.obj) {
+            return vec![i];
+        }
+        let mut out: Vec<u32> = self.tree.descendants(&sel.obj).into_iter().filter_map(|o| scene.by_obj.get(o).copied()).collect();
+        out.sort_unstable();
+        out
+    }
+
     /// The frame the view draws now, at `size` pixels.
     fn frame(&self, size: (u32, u32), background: [f64; 3]) -> Frame {
-        let selected_instance = self
-            .selection
-            .as_ref()
-            .and_then(|s| self.scene.as_ref()?.by_obj.get(&s.obj).copied())
-            .unwrap_or(0);
+        let selected_instances = self.selected_instances();
         let grid = self
             .show_grid
             // Nothing drawn yet in this document (all hidden, or empty): a 100 mm square.
@@ -2815,7 +2937,7 @@ impl App {
             view_proj: self.camera.view_proj(size.0 as f32 / size.1.max(1) as f32, drawn),
             forward: self.camera.forward(),
             selected_face: self.selection.as_ref().map_or(0, |s| s.face_id),
-            selected_instance,
+            selected_instances,
             show_edges: self.show_edges,
             edge_width: self.edge_width,
             palette: self.palette,
@@ -3289,6 +3411,10 @@ fn with_default_extension(p: PathBuf, ext: &str) -> PathBuf {
 
 enum TreeAction {
     Select(String),
+    /// Make the component active, or leave it when it is.
+    Activate(String),
+    /// Make these objects visible.
+    Show(Vec<String>),
     Visible(String, bool),
     EditSketch(String),
 }
@@ -3478,5 +3604,44 @@ mod tests {
         // A feature has no row of its own: its body's is shown.
         assert_eq!(t.row_path("Pad").unwrap(), ["Assembly", "Body"]);
         assert!(t.row_path("Gone").is_none());
+    }
+
+    #[test]
+    fn a_click_selects_the_outermost_component_inside_the_active_one() {
+        let mut t = Tree { roots: vec!["Nodes".into(), "Body".into()], ..Default::default() };
+        for (name, kind, children) in [
+            ("Nodes", "App::DocumentObjectGroup", &["Gantry"][..]),
+            ("Gantry", "App::Part", &["Plate", "Carriage"]),
+            ("Plate", "Part::Feature", &[]),
+            ("Carriage", "App::Part", &["Shuttle", "Bearings"]),
+            ("Shuttle", "Part::Feature", &[]),
+            ("Bearings", "App::DocumentObjectGroup", &["Bearing"]),
+            ("Bearing", "Part::Feature", &[]),
+            ("Body", BODY, &["Pad"]),
+            ("Pad", "PartDesign::Pad", &[]),
+        ] {
+            t.nodes.insert(name.into(), node(kind, children));
+        }
+        t.build_history();
+        // A folder is not a component: the gantry is the outermost one.
+        assert_eq!(t.component_for("Bearing", None).as_deref(), Some("Gantry"));
+        assert_eq!(t.component_for("Bearing", Some("Gantry")).as_deref(), Some("Carriage"));
+        // Inside the carriage nothing holds it but folders: the part itself is picked.
+        assert_eq!(t.component_for("Bearing", Some("Carriage")), None);
+        assert_eq!(t.component_for("Plate", Some("Gantry")), None);
+        // Outside the active component the outermost one is picked.
+        assert_eq!(t.component_for("Shuttle", Some("Other")).as_deref(), Some("Gantry"));
+        // A part outside every component keeps its faces.
+        assert_eq!(t.component_for("Pad", None), None);
+        assert_eq!(t.parent_component("Carriage").as_deref(), Some("Gantry"));
+        assert_eq!(t.parent_component("Gantry"), None);
+        t.nodes.get_mut("Bearings").unwrap().visible = false;
+        assert!(t.hidden_components().is_empty(), "a hidden folder inside a component stays hidden");
+        t.nodes.get_mut("Carriage").unwrap().visible = false;
+        t.nodes.get_mut("Nodes").unwrap().visible = false;
+        assert_eq!(t.hidden_components(), ["Carriage", "Nodes"]);
+        let mut all = t.descendants("Carriage");
+        all.sort_unstable();
+        assert_eq!(all, ["Bearing", "Bearings", "Carriage", "Shuttle"]);
     }
 }
