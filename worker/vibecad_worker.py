@@ -1738,6 +1738,7 @@ class Worker(Modelling):
         self.path = None
         self.gui = {}          # view provider name -> {"visible", "colors", "override", "material"}
         self.gui_files = {}    # GuiDocument.xml and the colour files it names, as read at open
+        self.linked_gui = {}   # file of another document the open one links to -> its self.gui
         self.mesh_cache = {}   # (shape hash, tolerance) -> (shape, encoded mesh)
         self.vis_changes = {}  # object name -> visibility set in the window, written on save
         self.tol, self.tol_key = None, None
@@ -1857,6 +1858,7 @@ class Worker(Modelling):
 
     def _reset(self):
         self.path, self.gui, self.gui_files = None, {}, {}
+        self.linked_gui = {}
         self.vis_changes = {}
         self.mesh_cache.clear()
         self.bodies.clear()
@@ -2986,30 +2988,86 @@ class Worker(Modelling):
     def _face_colors(self, o, n):
         if o.isDerivedFrom("Sketcher::SketchObject"):
             return [SKETCH_RGBA] * max(n, 1)
-        vp = self.gui.get(o.Name, {})
-        colors = vp.get("colors") or []
-        if o.TypeId in ("App::Link", "App::LinkElement"):
-            if vp.get("override") and vp.get("material"):
-                colors = [vp["material"]]
-            elif not colors:
-                linked = o.getLinkedObject(True)
-                if linked is not None and linked.Document == o.Document:
-                    colors = self.gui.get(linked.Name, {}).get("colors") or []
+        colors = self._own_colors(o)
+        if not colors and o.TypeId in LINK_TYPES:
+            linked = o.getLinkedObject(True)
+            if linked is not None and (linked.isDerivedFrom("App::Part") or not _has_shape(linked)):
+                # A link to a container is drawn as the compound of its members, in their order.
+                colors = self._members_colors(linked)
         if not colors:
             return [DEFAULT_RGBA] * max(n, 1)
         if len(colors) == n and n <= MAX_FACE_COLORS:
             return [tuple(c) for c in colors]
         return [tuple(colors[0])] * max(n, 1)
 
+    def _gui_of(self, o):
+        """The view provider settings of o, read from the file of the document o is in: an
+        assembly's links reach parts in other documents."""
+        if o.Document == self.doc:
+            return self.gui.get(o.Name, {})
+        path = o.Document.FileName
+        if path not in self.linked_gui:
+            self.linked_gui[path] = read_gui_document(path)[0] if path else {}
+        return self.linked_gui[path].get(o.Name, {})
+
+    def _link_chain(self, o):
+        """o, then each object a link leads to, down to the one that is not a link."""
+        chain = [o]
+        while chain[-1].TypeId in LINK_TYPES and len(chain) < 32:
+            nxt = chain[-1].getLinkedObject(False)
+            if nxt is None or nxt in chain:
+                break
+            chain.append(nxt)
+        return chain
+
+    def _own_colors(self, o):
+        """The colours o shows: a link's override material or its own colours, else those of
+        the object it leads to; a body without colours of its own shows its tip's."""
+        for x in self._link_chain(o):
+            vp = self._gui_of(x)
+            if x.TypeId in LINK_TYPES and vp.get("override") and vp.get("material"):
+                return [vp["material"]]
+            if vp.get("colors"):
+                return vp["colors"]
+            if x.isDerivedFrom("PartDesign::Body") and x.Tip is not None:
+                return self._gui_of(x.Tip).get("colors") or []
+        return []
+
+    def _members_colors(self, container):
+        """Face colours of the compound Part.getShape makes of a container: its visible members
+        in order, a member that is itself a container by its members. None when one has none."""
+        out = []
+        for sub in container.getSubObjects():
+            child = container.getSubObject(sub, retType=1)
+            if child is None:
+                continue
+            shown = container.isElementVisible(sub.rstrip("."))
+            if shown == 0 or (shown < 0 and not getattr(child, "Visibility", True)):
+                continue
+            n = len(Part.getShape(container, sub).Faces)
+            if n == 0:
+                continue  # the origin's axes and planes, an empty group: no faces in the compound
+            leaf = child.getLinkedObject(True)
+            if leaf is not None and not leaf.isDerivedFrom("App::Part") and _has_shape(leaf):
+                colors = self._own_colors(child)
+                if not colors:
+                    return None
+                out += colors if len(colors) == n else [colors[0]] * n
+            elif leaf is not None:
+                colors = self._members_colors(leaf)
+                if colors is None:
+                    return None
+                out += colors
+        return out
+
     def _finish(self, o):
         """The object's (specular r, g, b, shininess) when its appearance has one of its own; a
         link shows its object's."""
-        finish = self.gui.get(o.Name, {}).get("finish")
-        if finish is None and o.TypeId in ("App::Link", "App::LinkElement"):
-            linked = o.getLinkedObject(True)
-            if linked is not None and linked.Document == o.Document:
-                finish = self.gui.get(linked.Name, {}).get("finish")
-        return finish
+        for x in self._link_chain(o):
+            finish = self._gui_of(x).get("finish")
+            if finish is not None:
+                return finish
+        return None
 
 
 def placed_bodies(doc):
@@ -4170,6 +4228,10 @@ def global_placement(o):
     while (parent := path[0].getParentGeoFeatureGroup()) is not None and parent.Name not in {p.Name for p in path}:
         path.insert(0, parent)  # (a broken file may hold groups in a loop)
     return FreeCAD.GeoFeature.getGlobalPlacementOf(o, path[0], "".join(p.Name + "." for p in path[1:]))
+
+
+def _has_shape(o):
+    return hasattr(o, "Shape") and not o.Shape.isNull()
 
 
 def _is_container(o):

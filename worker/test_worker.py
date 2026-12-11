@@ -381,6 +381,61 @@ def check_moved_parts(cl):
     assert abs(block["added"]["volume"] - 1000) < 1e-6 and abs(block["removed"]["volume"] - 1000) < 1e-6, block
 
 
+LINKED_PARTS = """
+import FreeCAD as App
+d = App.newDocument("Parts")
+d.addObject("Part::Box", "Red")
+grp = d.addObject("App::Part", "Grp")
+grp.addObject(d.addObject("Part::Cylinder", "Green"))
+blue = d.addObject("Part::Box", "Blue")
+blue.Placement.Base = App.Vector(20, 0, 0)
+grp.addObject(blue)
+hidden = d.addObject("Part::Box", "Hidden")
+grp.addObject(hidden)
+hidden.Visibility = False
+d.recompute()
+d.saveAs(DIR + "/parts.FCStd")
+a = App.newDocument("Asm")
+a.saveAs(DIR + "/asm.FCStd")  # a link to another document needs its own document saved
+a.addObject("App::Link", "L_red").LinkedObject = d.getObject("Red")
+a.addObject("App::Link", "L_grp").LinkedObject = grp
+a.recompute()
+a.save()
+"""
+
+
+def _shape_color_vp(name, packed):
+    return ('<ViewProvider name="%s"><Properties Count="1" TransientCount="0">'
+            '<Property name="ShapeColor" type="App::PropertyColor"><PropertyColor value="%d"/></Property>'
+            '</Properties></ViewProvider>' % (name, packed))
+
+
+def check_linked_colors(cl):
+    """Links to parts in another document show those parts' colours (an assembly made of files):
+    a link to one part its colour, a link to an App::Part each visible member's, in order."""
+    d = tempfile.mkdtemp(prefix="vibecad-linked-")
+    script = os.path.join(d, "make.py")
+    with open(script, "w") as f:
+        f.write("DIR = %r\n" % d.replace("\\", "/") + LINKED_PARTS)
+    made = subprocess.run([FREECAD, "-c", "exec(open(%r).read())" % script], capture_output=True, text=True, timeout=120)
+    parts = os.path.join(d, "parts.FCStd")
+    assert made.returncode == 0 and os.path.exists(os.path.join(d, "asm.FCStd")), made.stdout + made.stderr
+    colors = {"Red": 0xFF000000, "Green": 0x00FF0000, "Blue": 0x0000FF00, "Hidden": 0xFFFF0000}
+    gui = ('<?xml version="1.0" encoding="utf-8"?><Document SchemaVersion="1"><ViewProviderData Count="4">'
+           + "".join(_shape_color_vp(n, c) for n, c in colors.items()) + "</ViewProviderData></Document>")
+    with zipfile.ZipFile(parts, "a") as z:
+        z.writestr("GuiDocument.xml", gui)
+    cl.call("open", path=os.path.join(d, "asm.FCStd"))
+    scene = cl.scene()
+    inst = {i["obj"]: i for i in scene["instances"]}
+    red, green, blue = (1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)
+    grp = inst["L_grp"].get("face_colors") or []
+    print("linked colours: L_red", inst["L_red"].get("color"), "L_grp", sorted(set(map(tuple, grp))), len(grp), "faces")
+    assert tuple(inst["L_red"]["color"]) == red, inst["L_red"]
+    assert [tuple(c) for c in grp] == [green] * 3 + [blue] * 6, grp
+    shutil.rmtree(d, ignore_errors=True)
+
+
 def _error(cl, cmd, **kw):
     """The error a command is refused with."""
     try:
@@ -520,6 +575,7 @@ def main(paths):
         print("still serving after NaN:", ok["ok"])
     check_new_document(cl)
     check_moved_parts(cl)
+    check_linked_colors(cl)
     cl.close()
 
     # A new FreeCAD process finds every mesh in the disk cache; the edit above did not leave
