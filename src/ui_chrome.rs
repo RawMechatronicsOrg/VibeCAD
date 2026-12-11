@@ -25,6 +25,10 @@ pub enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
     Open,
+    /// Make a folder a project versioned with git.
+    NewProject,
+    /// Show or hide the project panel.
+    ToggleProject,
     Save,
     SaveAs,
     Export,
@@ -104,6 +108,8 @@ pub struct SketchRibbon {
 /// What the ribbon needs to know to enable and mark its buttons.
 pub struct RibbonState {
     pub has_doc: bool,
+    /// A project is open; whether its panel is shown.
+    pub project: Option<bool>,
     pub has_selection: bool,
     /// The modelling command whose dialog is open.
     pub command: Option<Op>,
@@ -164,6 +170,10 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
                     button(ui, &mut out, Action::Open, Icon::Open, "Open", s.can_open, false, "Ctrl+O");
                     button(ui, &mut out, Action::Save, Icon::Save, "Save", s.has_doc, false, "Ctrl+S");
                     button(ui, &mut out, Action::SaveAs, Icon::SaveAs, "Save as", s.has_doc, false, "Ctrl+Shift+S");
+                });
+                group(ui, "PROJECT", |ui| {
+                    button(ui, &mut out, Action::NewProject, Icon::NewProject, "New project", s.can_open, false, "Make a folder a project: its files are versioned with git, saving commits, branches are variants of the design");
+                    button(ui, &mut out, Action::ToggleProject, Icon::Project, "Project", s.project.is_some(), s.project == Some(true), "The project panel: branch, files and history");
                 });
                 group(ui, "EXCHANGE", |ui| {
                     button(ui, &mut out, Action::Export, Icon::Export, "Export", s.has_doc, false, "STEP, STL, 3MF, OBJ (Ctrl+E)");
@@ -427,6 +437,10 @@ fn group(ui: &mut egui::Ui, caption: &str, add: impl FnOnce(&mut egui::Ui)) {
 #[derive(Clone, Copy)]
 enum Icon {
     Open,
+    /// A folder with a plus: a new project.
+    NewProject,
+    /// Two branches parting: the project panel.
+    Project,
     Scan,
     Save,
     SaveAs,
@@ -525,6 +539,19 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Open => {
             poly(&[(0.05, 0.25), (0.4, 0.25), (0.5, 0.35), (0.95, 0.35), (0.95, 0.85), (0.05, 0.85)], true);
             poly(&[(0.05, 0.85), (0.2, 0.5), (1.0, 0.5), (0.95, 0.85)], false);
+        }
+        Icon::NewProject => {
+            poly(&[(0.05, 0.25), (0.4, 0.25), (0.5, 0.35), (0.95, 0.35), (0.95, 0.85), (0.05, 0.85)], true);
+            p.line_segment([at(0.5, 0.47), at(0.5, 0.75)], s);
+            p.line_segment([at(0.36, 0.61), at(0.64, 0.61)], s);
+        }
+        Icon::Project => {
+            // A branch leaving the main line and coming back.
+            p.line_segment([at(0.3, 0.1), at(0.3, 0.9)], s);
+            poly(&[(0.3, 0.3), (0.72, 0.42), (0.72, 0.58), (0.3, 0.72)], false);
+            for (x, y) in [(0.3, 0.1), (0.3, 0.9), (0.72, 0.5)] {
+                p.circle_filled(at(x, y), 2.6, c);
+            }
         }
         Icon::Save | Icon::SaveAs => {
             poly(&[(0.1, 0.1), (0.75, 0.1), (0.9, 0.25), (0.9, 0.9), (0.1, 0.9)], true);

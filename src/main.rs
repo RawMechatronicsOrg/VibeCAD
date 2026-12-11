@@ -3,7 +3,7 @@
 //! FreeCAD runs headless in its own process (see `worker/vibecad_worker.py`); this program draws
 //! its shapes with wgpu and edits its documents through that worker.
 //!
-//!     vibecad [document.FCStd]
+//!     vibecad [document.FCStd | project.vibecad]
 //!     vibecad --mcp        an MCP server on stdio that drives the running window (see agent.rs)
 //!     vibecad --scan-cache <file>
 //!                          read a scan into its cache (or find it there) and print where the
@@ -23,6 +23,7 @@ mod modelling;
 mod navigation;
 mod picking;
 mod profile;
+mod project;
 mod render;
 mod scene;
 mod selftest;

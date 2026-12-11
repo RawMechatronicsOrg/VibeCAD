@@ -40,6 +40,8 @@ pub struct Settings {
     pub maximized: bool,
     /// How scans are drawn (SCAN tab).
     pub scan_display: ScanDisplay,
+    /// The project panel (files, branch, history) is shown when a project is open.
+    pub show_project: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +61,7 @@ impl Default for Settings {
             window_size: [1400.0, 900.0],
             maximized: false,
             scan_display: ScanDisplay::default(),
+            show_project: true,
         }
     }
 }
@@ -83,6 +86,7 @@ impl Settings {
             "window_size": self.window_size,
             "maximized": self.maximized,
             "scan_display": self.scan_display,
+            "show_project": self.show_project,
         })
     }
 
@@ -108,6 +112,7 @@ impl Settings {
             window_size: if size.iter().all(|s| s.is_finite() && (200.0..=20000.0).contains(s)) { size } else { d.window_size },
             maximized: get(v, "maximized", d.maximized),
             scan_display: get(v, "scan_display", d.scan_display),
+            show_project: get(v, "show_project", d.show_project),
         }
     }
 }

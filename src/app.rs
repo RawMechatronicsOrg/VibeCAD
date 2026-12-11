@@ -24,6 +24,7 @@ use crate::worker::{Body, Event, Part, Progress, Worker};
 
 mod file_watch;
 mod handles;
+mod project_panel;
 mod scan_edit;
 mod scans;
 mod sketch_mode;
@@ -64,6 +65,12 @@ enum Pending {
     /// A scan's new mask of deleted points: a file written for the worker to take in, or none
     /// to restore them all.
     ScanMask { obj: String, file: Option<PathBuf> },
+    /// An older version of the document read by the worker, for comparing; its label.
+    LoadVersion(String),
+    /// The open document compared with an older version (see project_panel.rs).
+    Compare(String),
+    /// A new empty document: after a checkout left the open one's file out.
+    New,
 }
 
 /// A tool call of the agent waiting for the worker.
@@ -72,6 +79,11 @@ struct AgentJob {
     /// Its entry in the feed.
     entry: usize,
     outlines: bool,
+    /// The call's own request, sent once this one (reading an older version) answers with the
+    /// state to put in its `before`.
+    then: Option<(String, Value)>,
+    /// The person had edits not saved when the call came (see `agent_edited`).
+    person_unsaved: bool,
 }
 
 struct Node {
@@ -323,6 +335,12 @@ pub struct App {
     attached: Option<attached::Tab>,
     /// Tells when another program, FreeCAD most often, writes the document's file.
     file_watch: file_watch::FileWatch,
+    /// The project the document belongs to: a folder versioned with git (see project_panel.rs).
+    project: Option<project_panel::ProjectView>,
+    show_project: bool,
+    /// The agent changed the document since it was opened or saved: unsaved edits then are
+    /// not only the person's.
+    agent_changed_since_save: bool,
 }
 
 impl App {
@@ -424,6 +442,9 @@ impl App {
                 let c = cc.egui_ctx.clone();
                 file_watch::FileWatch::start(move || c.request_repaint())
             },
+            project: None,
+            show_project: s.show_project,
+            agent_changed_since_save: false,
             update: if SelfTest::from_env().is_some() || in_freecad {
                 update::Check::default()
             } else {
@@ -480,6 +501,12 @@ impl App {
         if !self.may_discard() {
             return;
         }
+        // The new FreeCAD numbers its replies from 1 again: no call may wait for an old one.
+        let ctx = self.ctx.clone();
+        for (_, job) in std::mem::take(&mut self.agent_jobs) {
+            self.finish_agent(&ctx, job, Err(&"FreeCAD was restarted".to_string()));
+        }
+        self.project_restarted();
         self.worker = start_worker(&self.ctx);
         self.freecad = None;
         self.worker_error = None;
@@ -540,13 +567,24 @@ impl App {
         if !self.may_discard() {
             return;
         }
-        if let Some(p) = rfd::FileDialog::new().add_filter("FreeCAD document", &["FCStd", "fcstd", "FCSTD"]).pick_file() {
-            self.open(p);
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("FreeCAD document or VibeCAD project", &["FCStd", "fcstd", "FCSTD", "vibecad"])
+            .pick_file()
+        {
+            self.open_path(p);
         }
     }
 
     fn save(&mut self, choose: bool) {
         if self.doc_label.is_none() {
+            return;
+        }
+        if !choose && let Some(v) = self.viewing_version() {
+            self.error = Some(format!("this is version {v}, read-only: Save as keeps a copy of it"));
+            return;
+        }
+        if !choose && self.doc_path.as_deref().is_some_and(project_panel::in_version_copy) {
+            self.error = Some("this is an older version's copy, read-only: Save as keeps a copy of it".into());
             return;
         }
         let path = match (&self.doc_path, choose) {
@@ -557,8 +595,12 @@ impl App {
                 .save_file()
                 .map(|p| with_default_extension(p, "FCStd")),
         };
-        if let Some(p) = path {
-            self.save_to(p);
+        match path {
+            Some(p) if project_panel::in_version_copy(&p) => self.error = Some("older versions' copies are not written to: save somewhere else".into()),
+            Some(p) => {
+                self.save_to(p);
+            }
+            None => {}
         }
     }
 
@@ -777,7 +819,7 @@ impl App {
                         self.opened_at = Some(Instant::now());
                         self.request("attach", json!({}), Pending::Attach);
                     } else if let Some(p) = self.open_on_ready.take() {
-                        self.open(p);
+                        self.open_path(p);
                     }
                 }
                 // FreeCAD changed its document: show it as it is now.
@@ -807,7 +849,19 @@ impl App {
                 }
                 Event::Stream { id, part } => self.on_stream(id, part),
                 Event::Reply(r) => {
-                    if let Some(job) = self.agent_jobs.remove(&r.id) {
+                    if let Some(mut job) = self.agent_jobs.remove(&r.id) {
+                        if let (Some((cmd, mut args)), Ok(Body::Json(v))) = (job.then.take(), &r.result) {
+                            // The version is read: now the comparison the agent asked for.
+                            args["before"] = v["state"].clone();
+                            self.pending.remove(&r.id);
+                            match self.request(&cmd, args, Pending::AgentQuery) {
+                                Some(id) => {
+                                    self.agent_jobs.insert(id, job);
+                                }
+                                None => self.finish_agent(ctx, job, Err(&"FreeCAD is not running in the window".to_string())),
+                            }
+                            continue;
+                        }
                         match &r.result {
                             Ok(Body::Json(v)) => self.finish_agent(ctx, job, Ok(v)),
                             Err(e) => self.finish_agent(ctx, job, Err(e)),
@@ -826,6 +880,12 @@ impl App {
                             }
                             if matches!(kind, Pending::Validate) {
                                 self.validation.failed(r.id, &e);
+                            }
+                            if matches!(kind, Pending::LoadVersion(_) | Pending::Compare(_)) {
+                                self.compare_failed(r.id);
+                            }
+                            if matches!(kind, Pending::Open(_)) {
+                                self.project_open_failed();
                             }
                             // A drag the solver will not follow is shown by the sketch staying put.
                             if !matches!(kind, Pending::SketchPreview) {
@@ -853,12 +913,13 @@ impl App {
         let Body::Json(v) = body;
         {
             match kind {
-                kind @ (Pending::Open(_) | Pending::Reload(_) | Pending::Attach) => {
+                kind @ (Pending::Open(_) | Pending::Reload(_) | Pending::Attach | Pending::New) => {
                     self.sketch = None;
                     self.validation.clear();
                     self.doc_label = v["label"].as_str().map(str::to_string);
                     // A reload keeps the view where the person left it.
                     let fit = !matches!(kind, Pending::Reload(_));
+                    let opened = matches!(kind, Pending::Open(_));
                     self.doc_path = match kind {
                         Pending::Open(path) | Pending::Reload(path) => Some(path),
                         _ => v["path"].as_str().map(PathBuf::from),
@@ -870,10 +931,13 @@ impl App {
                     self.props = None;
                     self.scene = None;
                     self.modified = false;
+                    self.agent_changed_since_save = false;
                     self.clear_points();
                     self.error = None;
-                    let title = format!("VibeCAD — {}", self.doc_label.as_deref().unwrap_or(""));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    match self.doc_path.clone() {
+                        Some(path) if opened && self.attached.is_none() => self.project_follow(&path),
+                        _ => self.show_title(),
+                    }
                     self.request("tree", json!({}), Pending::Tree);
                     self.request("scene", json!({}), Pending::Scene { fit });
                 }
@@ -925,20 +989,24 @@ impl App {
                 Pending::Save(path) => {
                     // Its own save is not another program's change.
                     self.file_watch.watch(Some(&path));
-                    self.doc_path = Some(path);
+                    self.doc_path = Some(path.clone());
                     self.modified = false;
+                    self.agent_changed_since_save = false;
                     let restored = v["gui_entries_restored"].as_array().map_or(0, Vec::len);
                     self.info = Some(format!(
                         "saved {}{}",
                         v["path"].as_str().unwrap_or(""),
                         if restored > 0 { " (colours kept)" } else { "" }
                     ));
+                    self.commit_saved(&path, &v["steps"]);
                 }
                 Pending::Export => {
                     self.info = Some(format!("exported {} objects to {}", v["objects"], v["path"].as_str().unwrap_or("")));
                 }
                 Pending::Scene { .. } => self.on_scene_done(id, &v),
                 Pending::AgentQuery => {}
+                Pending::LoadVersion(label) => self.on_version_loaded(id, label, &v),
+                Pending::Compare(label) => self.on_compared(id, label, v),
                 Pending::Validate => self.on_validated(id, &v),
                 Pending::SketchData => self.on_sketch_data(&v),
                 Pending::SketchEdit(adds) => self.on_sketch_edit(adds, &v),
@@ -1195,6 +1263,7 @@ impl App {
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         let state = RibbonState {
             has_doc: self.doc_label.is_some(),
+            project: self.project.is_some().then_some(self.show_project),
             has_selection: self.selection.is_some(),
             command: self.command.as_ref().map(|c| c.op),
             can_open: self.freecad.is_some() && self.worker_error.is_none(),
@@ -1253,6 +1322,8 @@ impl App {
         for a in actions {
             match a {
                 Action::Open => self.open_dialog(),
+                Action::NewProject => self.new_project_dialog(),
+                Action::ToggleProject => self.show_project = !self.show_project,
                 Action::Save => self.save(false),
                 Action::SaveAs => self.save(true),
                 Action::Export => self.export_dialog(),
@@ -1344,6 +1415,11 @@ impl App {
         if self.show_feed {
             let at = view.right_bottom() + egui::vec2(-10.0, -24.0);
             ui_chrome::overlay(ctx, "feed", view, at, egui::Align2::RIGHT_BOTTOM, 430.0, feed_height, "Agent", |ui| self.feed_panel(ui));
+        }
+        if self.comparing() {
+            let at = view.left_bottom() + egui::vec2(280.0, -24.0);
+            let height = (view.height() * 0.6).max(200.0);
+            ui_chrome::overlay(ctx, "compare", view, at, egui::Align2::LEFT_BOTTOM, 380.0, height, "Compare", |ui| self.compare_panel(ui));
         }
         if self.validation.show {
             // Beside the tree, along the bottom of the view.
@@ -2760,6 +2836,8 @@ impl App {
         let a = &call.args;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let ready = self.freecad.is_some() && self.worker_error.is_none();
+        // The request that answers the call, when another must answer first (see `AgentJob`).
+        let mut then = None;
         // (worker command, its arguments, how its reply is handled in the window)
         let job = match call.tool.as_str() {
             "get_status" => {
@@ -2772,6 +2850,7 @@ impl App {
                     "loading_scene": self.loading.is_some(),
                     "selection": self.selection.as_ref().map(|s| json!({ "object": s.obj, "sub": s.sub })),
                     "paused": self.agent_paused,
+                    "project": self.project_status(),
                 });
                 return self.answer_agent(ctx, call, entry, Status::Done, ToolResult::ok(status.to_string()));
             }
@@ -2779,6 +2858,9 @@ impl App {
             "open_document" if self.modified => Err("the window has unsaved edits; ask the person to save or discard them".into()),
             "open_document" => Ok(self.open(PathBuf::from(s("path")))),
             _ if self.doc_label.is_none() => Err("no document is open; use open_document or ask the person".to_string()),
+            "save" if self.viewing_version().is_some() && a["path"].as_str().is_none_or(str::is_empty) => {
+                Err("the open document is an older version's read-only copy; ask the person, or save it with path to another file".into())
+            }
             "get_tree" => Ok(self.request("tree", json!({}), Pending::AgentQuery)),
             "get_properties" => Ok(self.request("props", json!({ "obj": s("object") }), Pending::AgentQuery)),
             "get_sketch" => Ok(self.request("sketch", json!({ "obj": s("object"), "outlines": true }), Pending::AgentQuery)),
@@ -2871,14 +2953,21 @@ impl App {
                 if let Some(m) = args.as_object_mut() {
                     m.remove("outlines");
                 }
-                Ok(self.request(&call.tool, args, Pending::AgentQuery))
+                match a["before"].as_str().and_then(|b| b.strip_prefix("commit:")) {
+                    None => Ok(self.request(&call.tool, args, Pending::AgentQuery)),
+                    Some(rev) => self.version_of(rev).map(|path| {
+                        then = Some((call.tool.clone(), args));
+                        self.request("load_version", json!({ "path": path.to_string_lossy(), "label": rev }), Pending::AgentQuery)
+                    }),
+                }
             }
             other => Err(format!("unknown tool {other}")),
         };
         match job {
             Ok(Some(id)) => {
                 let outlines = a["outlines"].as_bool() == Some(true);
-                self.agent_jobs.insert(id, AgentJob { call, entry, outlines });
+                let person_unsaved = self.modified && !self.agent_changed_since_save;
+                self.agent_jobs.insert(id, AgentJob { call, entry, outlines, then, person_unsaved });
             }
             Ok(None) => self.answer_agent(ctx, call, entry, Status::Failed, ToolResult::err("FreeCAD is not running in the window")),
             Err(e) => self.answer_agent(ctx, call, entry, Status::Failed, ToolResult::err(e)),
@@ -2889,7 +2978,11 @@ impl App {
     /// it gave, which may replace another file only with `overwrite`.
     fn agent_save_path(&self, a: &Value) -> Result<PathBuf, String> {
         let Some(given) = a["path"].as_str().filter(|p| !p.is_empty()) else {
-            return self.doc_path.clone().ok_or_else(|| "the document has no file yet: give a path".to_string());
+            return match &self.doc_path {
+                Some(d) if project_panel::in_version_copy(d) => Err("the open document is an older version's read-only copy: save it with path to another file".into()),
+                Some(d) => Ok(d.clone()),
+                None => Err("the document has no file yet: give a path".to_string()),
+            };
         };
         let p = with_default_extension(PathBuf::from(given), "FCStd");
         if !p.is_absolute() {
@@ -2897,6 +2990,9 @@ impl App {
         }
         if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("fcstd")) {
             return Err(format!("{given}: a FreeCAD document is saved as .FCStd"));
+        }
+        if project_panel::in_version_copy(&p) {
+            return Err(format!("{} is an older version's read-only copy: save to another path", p.display()));
         }
         if p.exists() && Some(&p) != self.doc_path.as_ref() && a["overwrite"].as_bool() != Some(true) {
             return Err(format!("{} exists and is not this document's file; pass overwrite: true to replace it", p.display()));
@@ -2906,7 +3002,14 @@ impl App {
 
     /// The worker answered a call of the agent: shape the reply for it, pictures included.
     fn finish_agent(&mut self, ctx: &egui::Context, job: AgentJob, result: Result<&Value, &String>) {
-        let AgentJob { call, entry, outlines } = job;
+        let AgentJob { call, entry, outlines, person_unsaved, .. } = job;
+        if let Ok(v) = result
+            && changes_document(&call)
+            && v["document_changed"].as_bool() != Some(false)
+        {
+            self.agent_changed_since_save = true;
+            self.agent_edited(person_unsaved);
+        }
         let v = match result {
             Err(e) => return self.answer_agent(ctx, call, entry, Status::Failed, ToolResult::err(e.clone())),
             Ok(v) => {
@@ -3088,6 +3191,16 @@ fn worker_change(c: &Value) -> Result<Value, String> {
     }
 }
 
+/// Whether an agent's call changes the document (a dry run does not).
+fn changes_document(call: &Call) -> bool {
+    let dry = call.args["dry_run"].as_bool() == Some(true);
+    match call.tool.as_str() {
+        "new_sketch" | "extrude" | "revolve" | "loft" | "sweep" | "primitive" | "undo" | "redo" => true,
+        "sketch_edit" | "set_property" | "set_properties" | "run_script" => !dry,
+        _ => false,
+    }
+}
+
 fn start_worker(ctx: &egui::Context) -> Worker {
     let ctx = ctx.clone();
     Worker::start(move || ctx.request_repaint())
@@ -3122,6 +3235,7 @@ impl App {
             window_size: self.window_size,
             maximized: self.maximized,
             scan_display: self.scans.display,
+            show_project: self.show_project,
         }
     }
 
@@ -3200,12 +3314,18 @@ impl eframe::App for App {
             return;
         }
         self.agent_calls(&ctx);
+        self.project_tick();
         self.reload_if_changed_on_disk();
         self.shortcuts(&ctx);
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").resizable(false).show(ui, |ui| self.status_panel(ui));
         if !self.tree.history.is_empty() {
             egui::Panel::bottom("timeline").resizable(false).show(ui, |ui| self.timeline_panel(ui));
+        }
+        if self.project.is_some() && self.show_project {
+            egui::Panel::left("project").resizable(true).default_size(250.0).min_size(180.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.project_panel(ui));
+            });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
         self.overlays(&ctx);
