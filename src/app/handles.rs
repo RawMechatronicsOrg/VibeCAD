@@ -499,7 +499,21 @@ impl App {
             }
             _ => plane,
         };
+        let hit = hit.map(|s| self.in_active_component(s));
         self.picked(hit);
+    }
+
+    /// A click in the view selects the component that holds what is under the cursor, one level
+    /// inside the active component (see `Tree::component_for`). An open command takes faces and
+    /// edges as they are.
+    fn in_active_component(&mut self, sel: Selection) -> Selection {
+        if self.command.is_some() {
+            return sel;
+        }
+        let Some(obj) = self.tree.component_for(&sel.obj, self.active.as_deref()) else { return sel };
+        let label = self.tree.nodes.get(&obj).map_or(obj.as_str(), |n| n.label.as_str());
+        self.info = Some(format!("picked {label}"));
+        Selection { obj, sub: None, face_id: 0 }
     }
 
     /// Picked and hovered edges, the extrude's preview and the handle, over the view.

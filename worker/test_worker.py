@@ -410,6 +410,32 @@ def _shape_color_vp(name, packed):
             '</Properties></ViewProvider>' % (name, packed))
 
 
+def check_boolean_inputs(cl):
+    """A boolean holds the shapes it is made from in the tree, as in FreeCAD's own tree; a shape
+    in an assembly component stays there, even when a feature outside it uses it."""
+    cl.call("script", code="""
+a = doc.addObject('Part::Box', 'CutBase')
+b = doc.addObject('Part::Cylinder', 'CutTool')
+c = doc.addObject('Part::Cut', 'Cutout')
+c.Base, c.Tool = a, b
+f = doc.addObject('Part::MultiFuse', 'Fused')
+f.Shapes = [c, doc.addObject('Part::Sphere', 'Bump')]
+part = doc.addObject('App::Part', 'Kept')
+part.addObject(doc.addObject('Part::Box', 'Inside'))
+doc.addObject('Part::Cut', 'Outside').Base = doc.getObject('Inside')
+for o in (a, b, c, doc.getObject('Bump')):
+    o.Visibility = False
+""")
+    tree, _ = cl.call("tree")
+    kids = {n["name"]: n["children"] for n in tree["nodes"]}
+    assert kids["Cutout"] == ["CutBase", "CutTool"] and kids["Fused"] == ["Cutout", "Bump"], kids
+    assert not {"CutBase", "CutTool", "Cutout", "Bump"} & set(tree["roots"]), tree["roots"]
+    assert kids["Kept"] == ["Inside"] and kids["Outside"] == [], kids
+    cl.call("set_visible", objs=["CutBase", "CutTool"], visible=True)
+    vis = {n["name"]: n["visible"] for n in cl.call("tree")[0]["nodes"]}
+    assert vis["CutBase"] and vis["CutTool"] and not vis["Bump"], "set_visible takes a list"
+
+
 def check_linked_colors(cl):
     """Links to parts in another document show those parts' colours (an assembly made of files):
     a link to one part its colour, a link to an App::Part each visible member's, in order."""
@@ -575,6 +601,7 @@ def main(paths):
         print("still serving after NaN:", ok["ok"])
     check_new_document(cl)
     check_moved_parts(cl)
+    check_boolean_inputs(cl)
     check_linked_colors(cl)
     cl.close()
 
