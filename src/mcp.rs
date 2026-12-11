@@ -51,7 +51,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "get_status",
-            "description": "The open document, FreeCAD's version, the selection in the window, and whether the person paused the agent.",
+            "description": "The open document, FreeCAD's version, the selection in the window, whether the person paused the agent, and the project the document belongs to: its folder, git branch, files not committed and last commit. In a project, save commits the document to the branch, and your edits go to a branch of their own (agent/<time>) that the person merges.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -231,7 +231,7 @@ pub fn tools() -> Value {
             "description": "Cross-sections of the bodies by parallel planes (normal . p = offset), like MRI slices: a picture of all cuts at one scale, and per cut its regions with area, centre, box and holes (circular holes with diameter and centre). With `before`, each cut is split into what both states have (grey), what was added (green) and what was removed (red).",
             "inputSchema": { "type": "object", "properties": {
                 "state": state,
-                "before": { "type": "string", "description": "An earlier state id to compare with." },
+                "before": { "type": "string", "description": "An earlier state id to compare with, or in a project a commit of the document's file: \"commit:HEAD\" (the last commit), \"commit:main\", \"commit:a1b2c3d\"." },
                 "body": body,
                 "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Plane normal along an axis (default z). Plane coordinates (u, v): z gives (x, y), x gives (y, z), y gives (x, z)." },
                 "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Any plane normal, instead of axis." },
@@ -245,7 +245,7 @@ pub fn tools() -> Value {
             "name": "diff",
             "description": "What changed in each body between two states, as exact solids: added (in `state`, not in `before`) and removed, each with volume, box, centre and per solid a shape guess (box, cylinder) and its faces by surface (plane normal and offset, cylinder radius and axis, ...). Also a picture of three cuts (x, y, z) through the changed region.",
             "inputSchema": { "type": "object", "properties": {
-                "before": { "type": "string", "description": "The earlier state id." },
+                "before": { "type": "string", "description": "The earlier state id, or in a project a commit of the document's file: \"commit:HEAD\" (the last commit), \"commit:main\" (another branch), \"commit:a1b2c3d\"." },
                 "state": state,
                 "body": body,
                 "sections": { "type": "boolean", "description": "Include the three cuts (default true)." }

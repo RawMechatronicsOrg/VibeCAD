@@ -107,6 +107,10 @@ CACHE_VERSION = 3  # 2: meshes carry "curved_faces", B-rep edges only for shapes
 CACHE_LIMIT = 1 << 30
 # States kept per document (the first, at open, always stays), and planes per `slice`.
 MAX_STATES = 200
+# Older versions of the project kept by `load_version`.
+MAX_VERSIONS = 8
+# Undo step names `save_as` reports.
+MAX_STEPS = 200
 MAX_SLICES = 24
 # Points of the outlines of one `slice` reply, all cuts together; past it they are coarser.
 MAX_OUTLINE_POINTS = 200000
@@ -187,8 +191,11 @@ class Modelling:
                 if trial:
                     out.update(self._trial(title))
                 return out
+            changed = doc.HasPendingTransaction
             commit_transaction(doc)
             committed = True
+            if changed:
+                self._step(title)
         finally:
             if not committed:  # failed, or a dry run: put the document back
                 abort_transaction(doc)
@@ -207,6 +214,12 @@ class Modelling:
         if doc.RedoCount:
             raise ValueError("a dry run would drop the %d step(s) that redo can bring back: redo them, or make "
                              "an edit, first" % doc.RedoCount)
+
+    def _step(self, title):
+        """Note a committed undo step: a new one drops what redo could bring back."""
+        self.steps.append(title)
+        del self.steps[:-MAX_STEPS]
+        self.undone.clear()
 
     def _record_edit(self, cause):
         """A state after an edit, and what an agent needs to compare it with the one before."""
@@ -1756,6 +1769,10 @@ class Worker(Modelling):
         self.next_state = 0
         self.trials = {}       # dry runs: id -> state, see `cmd_set_props`
         self.next_trial = 0
+        self.versions = []     # older versions of the project, as states: see `cmd_load_version`
+        self.next_version = 1
+        self.steps = []        # titles of the undo steps since open, new or the last save: see `cmd_save_as`
+        self.undone = []       # those undo took off `steps`, for redo
 
     # ---- documents -------------------------------------------------------------------
 
@@ -1763,17 +1780,20 @@ class Worker(Modelling):
         path = req["path"]
         if req.get("reload") and self.doc is not None:
             # Another program wrote the file: FreeCAD would hand back the document it holds,
-            # so close that one and read the file again.
+            # so close that one, and the documents its links pulled in (they hold the old
+            # files too), and read the file again.
             self._close()
         new = self._open_reporting(path, req.get("id"))  # raises on a bad file; the open document stays
         # Opening the open document again keeps it as it is, edits included.
         still_edited = self.edited and self.doc is not None and self.doc.Name == new.Name
         if self.doc is not None and self.doc.Name != new.Name:
-            self._close()
+            self._close(keep=[d.Name for d in new.getDependentDocuments()])
         self._reset()
         self.edited = still_edited
         self.doc = new
         self.doc.UndoMode = 1
+        if not still_edited:
+            self.steps, self.undone = [], []
         self.path = path
         self.gui, self.gui_files = read_gui_document(path)
         if not still_edited or not self.states:
@@ -1820,19 +1840,70 @@ class Worker(Modelling):
         self._reset()
         self.doc = FreeCAD.newDocument("Unnamed")
         self.doc.UndoMode = 1
+        self.steps, self.undone = [], []
         self.states, self.next_state = [], 0
         self.trials.clear()
         self._record("new")
         return {"name": self.doc.Name, "label": self.doc.Label, "path": None}
 
     def cmd_save_as(self, req):
+        """Write the document to "path". The reply's "steps" are the names of FreeCAD's undo
+        steps made since the document was opened or last saved, oldest first (the last
+        MAX_STEPS): what the file gained, in words. Undoing past the last save leaves fewer of
+        them, or none. The worker keeps the list itself, as FreeCAD's undo stack is capped."""
         doc = self._doc()
         path = req["path"]
+        steps = list(self.steps)
         doc.saveAs(path)
         restored = restore_gui_files(path, self.gui_files, self.vis_changes)
         self.path = path
         self.edited = False  # the file describes the shapes again
-        return {"path": path, "gui_entries_restored": restored}
+        self.steps, self.undone = [], []
+        return {"path": path, "gui_entries_restored": restored, "steps": steps}
+
+    def cmd_load_version(self, req):
+        """Read an older version of the open document's file ("path", absolute; "label" is
+        free text) as a version state, "v1", "v2", ... (the last MAX_VERSIONS are kept), which
+        `diff` and `slice` take like any other state and the timeline does not list.
+
+        The file is opened as a document of its own, its bodies are read as the states of the
+        open document read theirs (same names, document coordinates), and every document
+        this opened, the version and those its links pulled in, is closed again: the open
+        document, its undo, states and scene stay as they were. Links to other files resolve
+        from the version file's own folder. The reply is {"state", "label", "bodies"}."""
+        doc = self._doc()
+        path = os.path.abspath(req["path"])
+        same = lambda a, b: os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+        if self.path and same(path, self.path) or doc.FileName and same(path, doc.FileName):
+            raise ValueError("%s is the open document's own file; a version is another file" % path)
+        known = set(FreeCAD.listDocuments())
+        active = FreeCAD.ActiveDocument.Name if FreeCAD.ActiveDocument else None
+        try:
+            old = FreeCAD.openDocument(path)
+            shapes, prints = {}, {}
+            for name, (own, matrix, label) in placed_bodies(old).items():
+                try:
+                    shape = own.copy() if matrix.isUnity() else own.transformed(matrix)
+                except Exception:
+                    continue
+                shapes[name] = (shape, label)
+                prints[name] = Fingerprint(ShapeMeasures(shape), box_print(shape))
+        finally:
+            for name in reversed(list(FreeCAD.listDocuments())):
+                if name not in known:
+                    try:
+                        FreeCAD.closeDocument(name)
+                    except Exception:
+                        pass
+            if active in FreeCAD.listDocuments():
+                FreeCAD.setActiveDocument(active)
+        sid = "v%d" % self.next_version
+        self.next_version += 1
+        state = {"id": sid, "cause": "version", "label": req.get("label") or None, "t": round(time.time(), 3),
+                 "shapes": shapes, "prints": prints, "changed": []}
+        self.versions.append(state)
+        del self.versions[:-MAX_VERSIONS]
+        return {"state": sid, "label": state["label"], "bodies": self._body_summaries(state)}
 
     def cmd_export(self, req):
         path = req["path"]
@@ -1848,12 +1919,18 @@ class Worker(Modelling):
             raise ValueError("unsupported export format: " + ext)
         return {"path": path, "objects": len(objs)}
 
-    def _close(self):
-        if self.doc is not None:
-            try:
-                FreeCAD.closeDocument(self.doc.Name)
-            except Exception:
-                pass
+    def _close(self, keep=()):
+        """Close every FreeCAD document but those named in `keep`: the open one and what its
+        links pulled in, which would otherwise stay open with the files as they were and
+        serve the links of the next document. The window's worker is FreeCAD's own session
+        only through `GuiWorker`, which refuses `open` and `new`, so no one else's document
+        is closed here."""
+        for name in reversed(list(FreeCAD.listDocuments())):
+            if name not in keep:
+                try:
+                    FreeCAD.closeDocument(name)
+                except Exception:
+                    pass
         self.doc = None
 
     def _reset(self):
@@ -2092,6 +2169,8 @@ class Worker(Modelling):
             out["document_changed"] = bool(doc.HasPendingTransaction)
             commit_transaction(doc)
             committed = True
+            if out["document_changed"]:
+                self._step(title)
         finally:
             if not committed:  # refused, failed, or a dry run: put the document back
                 abort_transaction(doc)
@@ -2208,7 +2287,10 @@ class Worker(Modelling):
         except Exception:
             abort_transaction(doc)
             raise
+        changed = doc.HasPendingTransaction
         commit_transaction(doc)
+        if changed:
+            self._step("Set tip")
         self._follow_tips(tips)
         broken = [o.Name for o in doc.Objects if "Invalid" in o.State]
         return dict({"broken": broken}, **self._record_edit("set tip of %s to %s" % (body.Name, feature.Name)))
@@ -2234,6 +2316,8 @@ class Worker(Modelling):
         if doc.UndoCount:
             self.edited = True
             tips = self._tips()
+            if self.steps:
+                self.undone.append(self.steps.pop())
             doc.undo()
             doc.recompute()
             self._follow_tips(tips)
@@ -2246,6 +2330,8 @@ class Worker(Modelling):
         if doc.RedoCount:
             self.edited = True
             tips = self._tips()
+            if self.undone:
+                self.steps.append(self.undone.pop())
             doc.redo()
             doc.recompute()
             self._follow_tips(tips)
@@ -2321,6 +2407,9 @@ class Worker(Modelling):
                 return s["shapes"], s["prints"]
         if sid in self.trials:
             return self.trials[sid]["shapes"], self.trials[sid]["prints"]
+        for s in self.versions:
+            if s["id"] == sid:
+                return s["shapes"], s["prints"]
         raise KeyError("no state %s; get_timeline lists the states, and the trial states of the "
                        "last %d dry runs are kept" % (sid, MAX_TRIALS))
 

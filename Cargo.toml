@@ -10,6 +10,8 @@ base64 = "0.22"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 e57 = "0.11.14"
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "accesskit", "links"] }
+# A project's versions (see project.rs): libgit2 built from source, without network support.
+git2 = { version = "0.21.0", default-features = false }
 glam = { version = "0.34.3", features = ["bytemuck"] }
 png = "0.18"
 rayon = "1.12.0"

@@ -43,6 +43,9 @@ For you:
   left as PLY.
 - **Large assemblies that open at once.** Boxes first, then the meshes, tessellated by several
   processes and kept in a disk cache.
+- **Projects with their history.** A project is a folder of parts and assemblies, versioned with
+  git under the hood: saving commits, a branch is a variant of the design, and any older version
+  opens read-only or is compared with the open document body by body.
 
 For your agent:
 
@@ -161,6 +164,65 @@ EDGE WIDTH slider sets the edge width from 1 to 4 pixels (default 1.5).
 | Ctrl+Z, Ctrl+Y | undo, redo |
 | Esc | close the open command, else clear the selection |
 | Del | delete the selected object |
+
+## Projects
+
+A part is a document of features; an assembly is a document of links to parts in other files.
+A project keeps them together: a folder with a metafile `<name>.vibecad` at its root, versioned
+with git (libgit2, built into VibeCAD: git itself need not be installed). FILE → New project
+makes a folder one: it writes the metafile, a `.gitattributes` that marks `.FCStd` files binary
+and a `.gitignore` for FreeCAD's backups, and commits what the folder holds. Open the metafile
+(Ctrl+O, or `vibecad frame.vibecad`) to open the project and its document, the one marked
+"opens first";
+opening any document inside a project's folder opens its project too.
+
+The metafile holds only what is nowhere else:
+
+```json
+{ "vibecad_project": 1, "name": "frame", "root": "assembly/frame.FCStd" }
+```
+
+The list of parts is the folder itself, and what an assembly is made of is in its links, which
+FreeCAD keeps as paths relative to the assembly's file.
+
+The project panel on the left (FILE → Project shows or hides it) has three parts:
+
+- **Branches.** Every branch, the one the folder holds lit. Click another to switch to it: its
+  files go in the folder and the document opens again (files changed and not committed are
+  committed first, after asking). Merge here takes a branch's work into the lit one. A field
+  makes a new branch from the lit one. Switching and merging wait while FreeCAD is still saving,
+  loading or editing.
+- **Files.** Every file of the project, marked M (changed), + (new) or D (deleted) since the
+  last commit. Click a document to open it; right-click makes it the one opened with the project.
+  A field and Commit commit every change, those other programs made included.
+- **History.** The branch's commits, newest first. Click one for its Compare and Open read-only
+  buttons (right-click gives them too). Compare sets it against the open
+  document: the Compare panel lists the bodies that changed with their change of volume, and
+  cuts through the changed region (green: added since that version, red: removed). Double-click
+  one to open that version's copy, read-only (Save as keeps it under another name).
+
+Saving a document of the project commits it to the branch, with the steps made since the last
+save as the message ("frame.FCStd: Sketch, Extrude, Fillet"). FreeCAD documents are zip files,
+so git keeps each saved version whole and never merges inside one: a merge takes each file from
+one side, and asks which, file by file, when both branches changed it. Keep parts in files of
+their own and two branches rarely touch the same one.
+
+When the agent changes a document of a project, its edits go to a branch of their own,
+`agent/<date-time>` (UTC), made from the branch you were on; the panel then offers to merge it
+back or to return without it. The branch is made at the agent's first edit that changed
+something; when you had edits not saved yet, the agent stays on your branch instead, so that your
+edits are not carried off with its own. Leaving the agent's branch while its edits are not saved
+saves them there first, so its work is never lost by switching. Untick "Agent edits on a branch of their own" to let it
+work on your branch. `get_status` tells the agent the project, branch and files not committed,
+and `diff` and `slice` take `before: "commit:HEAD"` (or a branch, or a commit id) to compare with
+a committed version.
+
+FILE → New project makes a folder a project. A folder inside another git repository (a home
+folder kept in git, say) gets a repository of its own unless you choose to keep the versions in
+the outer one, whose branches are then shared with everything else in it; the panel names that
+repository. A folder with more than 2000 files or 2 GB asks first, since all of it is committed.
+Older versions written for opening or comparing go to the system's temporary folder, read-only,
+and are removed after a week.
 
 ## Modelling
 
@@ -354,7 +416,9 @@ feature on the way could not be checked whole.
   ones (`datum_plane`, `extrude`, `revolve`, `loft`, `sweep`, `primitive`, `fillet`, `mirror`,
   `pattern`, `copy`, `delete`), `edges`,
   `face` and `fillet_preview` for picking edges and drawing handles and previews, and the agent's (`snapshot`, `timeline`,
-  `slice`, `diff`), `validate`, `add_scan` and `scan_mask`. Requests go out as
+  `slice`, `diff`), `load_version` (an older version's file read as a state `v1`, `v2`, ...
+  that `diff` and `slice` take, its documents closed again), `validate`, `add_scan` and
+  `scan_mask`. Requests go out as
   they are made; replies come back in order, a scene's stream frames before its reply, except
   that `tree` and `props` asked while a scene streams are answered at once, between its frames,
   so the tree and the properties of a selected part do not wait for a large assembly to load.
@@ -674,6 +738,15 @@ zoomed view. It also runs on other documents, where the `Pad` steps just report 
 
 ## Limits
 
+- Projects: there is no push, pull or remote: the history lives in the folder's own repository
+  (use git itself to share it). Every saved version of a `.FCStd` is kept whole, and a project's
+  scans are committed like any other file, so a large scan in the folder makes the repository
+  large (`.gitignore` it, or keep it outside). The agent's branch and the branch it came from are
+  remembered only while the window runs. The comparison is body by body and only of solids; it
+  is not drawn in the 3D view. Opening a project's file from a FreeCAD tab does not follow the
+  project. An assembly's links to files outside the project's folder are not versioned: an older
+  version reads them as they are now, or not at all when they are relative and point above the
+  folder.
 - Scans: every point of a scan is held in memory (about 20 bytes a point, twice that while it is
   first read and sorted) and on the GPU; a scan larger than the GPU's memory is not shown, and
   points are not streamed from disk. Measured on 16 cores, without the cache: 30 million points
