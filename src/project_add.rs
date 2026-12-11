@@ -240,7 +240,8 @@ mod tests {
         freecad(
             &root,
             &format!(
-                "da = FreeCAD.newDocument('A'); box = da.addObject('Part::Box', 'Box'); da.recompute(); da.saveAs('{}')\n\
+                "da = FreeCAD.newDocument('A'); box = da.addObject('Part::Box', 'Box'); da.addObject('Part::Box', 'Spare')\n\
+                 da.recompute(); da.saveAs('{}')\n\
                  for name, path in (('B', '{}'), ('C', '{}')):\n    d = FreeCAD.newDocument(name); d.saveAs(path)\n    \
                  l = d.addObject('App::Link', 'L'); l.LinkedObject = box; d.recompute(); d.save()",
                 py(&a),
@@ -268,9 +269,10 @@ mod tests {
         freecad(
             &root,
             &format!(
-                "out = []\nfor name in ('asm/b.FCStd', 'asm/c.FCStd'):\n    \
-                 d = FreeCAD.openDocument('{}/' + name)\n    out.append(d.getObject('L').LinkedObject.Document.FileName)\n\
-                 open('{}', 'w').write('\\n'.join(out))",
+                "assert FreeCAD.openDocument('{0}/parts/a.FCStd').getObject('Spare'), 'the part is copied whole'\n\
+                 out = []\nfor name in ('asm/b.FCStd', 'asm/c.FCStd'):\n    \
+                 d = FreeCAD.openDocument('{0}/' + name)\n    out.append(d.getObject('L').LinkedObject.Document.FileName)\n\
+                 open('{1}', 'w').write('\\n'.join(out))",
                 py(&folder),
                 py(&report)
             ),

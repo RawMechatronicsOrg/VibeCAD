@@ -4914,7 +4914,8 @@ def _copy_documents(job, out):
     for path in job["files"]:
         if not os.path.isfile(path):
             raise FileNotFoundError("%s is not there" % path)
-        doc = FreeCAD.openDocument(os.path.abspath(path))
+        with _whole_documents():
+            doc = FreeCAD.openDocument(os.path.abspath(path))
         for d in doc.getDependentDocuments():
             if d.FileName:
                 docs.setdefault(_norm(d.FileName), d)
@@ -4991,6 +4992,9 @@ def _copy_documents(job, out):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         _, gui = read_gui_document(source)
         save_document(d, target)
+        if not os.path.isfile(target):
+            # FreeCAD logs why and raises nothing (a partly loaded document is never saved).
+            raise IOError("FreeCAD did not write %s, the copy of %s" % (target, source))
         restore_gui_files(target, gui)
         out["copied"].append({"from": source, "to": target})
         saved.append(target)
@@ -4999,6 +5003,23 @@ def _copy_documents(job, out):
     if reuse:
         for path in saved:
             relink_file(path, reuse)
+
+
+@contextlib.contextmanager
+def _whole_documents():
+    """FreeCAD opens a document that another one links to only partly (the objects linked to), and
+    never saves such a document: while this holds, every document opens whole. The preference is
+    put back after, so FreeCAD's own windows keep theirs."""
+    group = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
+    before = group.GetBool("NoPartialLoading", False)
+    group.SetBool("NoPartialLoading", True)
+    try:
+        yield
+    finally:
+        if before:
+            group.SetBool("NoPartialLoading", True)
+        else:
+            group.RemBool("NoPartialLoading")
 
 
 def relink_file(path, moved):
