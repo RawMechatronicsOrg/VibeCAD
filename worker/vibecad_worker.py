@@ -26,6 +26,7 @@ import contextlib
 import ctypes
 import hashlib
 import hmac
+import html
 import io
 import math
 import json
@@ -1854,7 +1855,7 @@ class Worker(Modelling):
         doc = self._doc()
         path = req["path"]
         steps = list(self.steps)
-        doc.saveAs(path)
+        save_document(doc, path)
         restored = restore_gui_files(path, self.gui_files, self.vis_changes)
         self.path = path
         self.edited = False  # the file describes the shapes again
@@ -1904,6 +1905,85 @@ class Worker(Modelling):
         self.versions.append(state)
         del self.versions[:-MAX_VERSIONS]
         return {"state": sid, "label": state["label"], "bodies": self._body_summaries(state)}
+
+    def cmd_version_meshes(self, req):
+        """The parts of a version of a document ("path": a file of its own, never the open
+        document's) as coarse meshes in document coordinates, for a picture of that version:
+        {"bodies": [{"body", "label", "mesh"}]}. With "before" (the file of an older version),
+        only the parts that differ between the two, each with its "change" ("created",
+        "removed" or "changed"), "delta_volume", and what was "added" since the older version
+        and what was "removed", as meshes too ("error" instead when the boolean failed).
+        A mesh is {"points": [x, y, z, ...], "triangles": [i, j, k, ...]}.
+
+        The open document, its undo, states and scene stay as they were: every document this
+        opens (the versions and the files their links pull in) is closed again."""
+        after = self._version_bodies(req["path"])
+        before = self._version_bodies(req["before"]) if req.get("before") else None
+        box = FreeCAD.BoundBox()
+        for bodies in (after, before or {}):
+            for shape, _, _ in bodies.values():
+                box.add(shape.BoundBox)
+        # One deflection for everything, so parts and changes are drawn alike: a picture is a
+        # few hundred pixels wide.
+        tol = max(box.DiagonalLength / 400.0, 1e-3) if box.isValid() and box.DiagonalLength < 1e30 else 0.1
+        out = []
+        for name in sorted(set(after) | set(before or {})):
+            a, b = after.get(name), (before or {}).get(name)
+            entry = {"body": name, "label": (a or b)[1]}
+            if before is None:
+                entry["mesh"] = coarse_mesh(a[0], tol)
+                out.append(entry)
+                continue
+            if a is not None and b is not None and a[2] == b[2]:
+                continue
+            try:
+                if b is None:
+                    entry["change"], added, removed = "created", a[0], None
+                elif a is None:
+                    entry["change"], added, removed = "removed", None, b[0]
+                else:
+                    entry["change"] = "changed"
+                    added, removed = a[0].cut(b[0]), b[0].cut(a[0])
+            except Exception as e:
+                entry["change"], added, removed = "changed", None, None
+                entry["error"] = "boolean failed: " + error_text(e)
+            entry["delta_volume"] = round((a[0].Volume if a else 0.0) - (b[0].Volume if b else 0.0), 6)
+            entry["mesh"] = coarse_mesh((a or b)[0], tol)
+            for key, shape in (("added", added), ("removed", removed)):
+                if shape is not None and shape.Solids:
+                    entry[key] = coarse_mesh(shape, tol)
+            out.append(entry)
+        return {"bodies": out}
+
+    def _version_bodies(self, path):
+        """{name: (shape in document coordinates, label, fingerprint)} of the parts of a file
+        opened beside the open document, and closed again."""
+        path = os.path.abspath(path)
+        same = lambda a, b: os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+        doc = self.doc
+        if doc is not None and (self.path and same(path, self.path) or doc.FileName and same(path, doc.FileName)):
+            raise ValueError("%s is the open document's own file; a version is another file" % path)
+        known = set(FreeCAD.listDocuments())
+        active = FreeCAD.ActiveDocument.Name if FreeCAD.ActiveDocument else None
+        out = {}
+        try:
+            old = FreeCAD.openDocument(path)
+            for name, (own, matrix, label) in placed_bodies(old).items():
+                try:
+                    shape = own.copy() if matrix.isUnity() else own.transformed(matrix)
+                except Exception:
+                    continue
+                out[name] = (shape, label, Fingerprint(ShapeMeasures(shape), box_print(shape)))
+        finally:
+            for name in reversed(list(FreeCAD.listDocuments())):
+                if name not in known:
+                    try:
+                        FreeCAD.closeDocument(name)
+                    except Exception:
+                        pass
+            if active in FreeCAD.listDocuments():
+                FreeCAD.setActiveDocument(active)
+        return out
 
     def cmd_export(self, req):
         path = req["path"]
@@ -3187,6 +3267,20 @@ def placed_bodies(doc):
             continue
         out[o.Name] = (shape, matrix, o.Label)
     return out
+
+
+def coarse_mesh(shape, tol):
+    """A shape's triangles in one flat mesh: {"points": [x, y, z, ...], "triangles": [i, ...]}."""
+    points, triangles = [], []
+    try:
+        pts, tris = shape.tessellate(tol)
+    except Exception:
+        return {"points": points, "triangles": triangles}
+    for p in pts:
+        points.extend((round(p.x, 3), round(p.y, 3), round(p.z, 3)))
+    for t in tris:
+        triangles.extend(t)
+    return {"points": points, "triangles": triangles}
 
 
 def _body_of(o):
@@ -4668,6 +4762,34 @@ def parse_color_list(data):
         return []
 
 
+def clear_errno():
+    """FreeCAD's save fails ("Failed to write all data to file Permission denied") when the C
+    library's errno is set, whatever set it, not only its own writing: seen on Windows after
+    Python's zipfile read a document (it leaves errno 13), the next save of any document
+    failed. Clear it right before saving."""
+    try:
+        import ctypes
+        if os.name == "nt":
+            ctypes.cdll.ucrtbase._set_errno(0)
+            return
+        libc = ctypes.CDLL(None)
+        where = getattr(libc, "__errno_location", None) or getattr(libc, "__error", None)
+        if where is not None:
+            where.restype = ctypes.POINTER(ctypes.c_int)
+            where().contents.value = 0
+    except Exception:
+        pass
+
+
+def save_document(doc, path=None):
+    """`doc.saveAs(path)`, or `doc.save()` without a path, with errno cleared first."""
+    clear_errno()
+    if path is None:
+        doc.save()
+    else:
+        doc.saveAs(path)
+
+
 def restore_gui_files(path, files, vis_changes=None):
     """A headless save writes no GuiDocument.xml. Put back the one read at open, with its colour
     files and the visibility set in the window, so FreeCAD shows the document as VibeCAD did.
@@ -4700,6 +4822,210 @@ def _with_visibility(raw, vis_changes):
                 if b is not None:
                     b.set("value", "true" if want else "false")
     return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8")
+
+
+# ---- documents copied into a project (VIBECAD_ROLE=copy) ----------------------------------
+
+def copy_documents(job_file):
+    """Copy FreeCAD documents into a project's folder, with every document they link to that is
+    not in the folder already, so that the copies link to each other and nothing outside.
+
+    Runs in a FreeCAD of its own (VIBECAD_ROLE=copy, the job in VIBECAD_JOB): the window's open
+    document and its undo are never touched, and a document the window has open is copied as its
+    file is. The job is JSON {"files": [paths], "project": folder, "dest": folder in it,
+    "known": {source file: its copy in the project}, copies made before}; a document copied
+    before is not copied again (its copy may have been edited in the project since): what
+    links to it links to that copy. The
+    result is written to the job's file name + ".out": {"copied": [{"from", "to"}], "kept":
+    [paths already in the folder], "relinked": [documents in the folder that linked to files
+    outside it, saved again to link to the copies], "reused": [{"from", "to"}] (copied
+    before, or the same bytes were there under that name), "error"}.
+
+    Where a copy goes: the files to copy keep their places relative to the folder they all sit
+    in, under "dest"; on different drives each goes to "dest" by its name. A name taken by a
+    different file gets " (2)", " (3)", ... The source files are only read. Colours and
+    visibility, which a headless save drops, are put back from each source."""
+    with open(job_file, encoding="utf-8") as f:
+        job = json.load(f)
+    out = {"copied": [], "kept": [], "relinked": [], "reused": []}
+    try:
+        _copy_documents(job, out)
+    except Exception as e:
+        out["error"] = error_text(e)
+    with open(job_file + ".out", "w", encoding="utf-8") as f:
+        json.dump(out, f)
+
+
+def _norm(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _inside(path, folder):
+    try:
+        return os.path.commonpath([_norm(path), _norm(folder)]) == _norm(folder)
+    except ValueError:  # another drive
+        return False
+
+
+def _same_bytes(a, b):
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(1 << 20), fb.read(1 << 20)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def _copy_documents(job, out):
+    project, dest = job["project"], job["dest"]
+    if not _inside(dest, project):
+        raise ValueError("%s is not in the project's folder %s" % (dest, project))
+    docs = {}  # normalised file -> document, every document the files pull in
+    for path in job["files"]:
+        if not os.path.isfile(path):
+            raise FileNotFoundError("%s is not there" % path)
+        doc = FreeCAD.openDocument(os.path.abspath(path))
+        for d in doc.getDependentDocuments():
+            if d.FileName:
+                docs.setdefault(_norm(d.FileName), d)
+    outside = {k: d for k, d in docs.items() if not _inside(d.FileName, project)}
+    out["kept"] = sorted(d.FileName for k, d in docs.items() if k not in outside)
+    if not outside:
+        return
+    # Copied before, and the copy is still there: links go to it.
+    known = {_norm(src): dst for src, dst in (job.get("known") or {}).items() if os.path.isfile(dst)}
+    reuse = {k: known[k] for k in outside if k in known}
+    try:
+        common = os.path.commonpath([os.path.dirname(d.FileName) for d in outside.values()])
+    except ValueError:
+        common = None
+    taken = {_norm(t) for t in reuse.values()}
+    targets = dict(reuse)
+    for key, d in sorted(outside.items(), key=lambda kv: kv[1].FileName.lower()):
+        if key in reuse:
+            continue
+        rel = os.path.relpath(d.FileName, common) if common else os.path.basename(d.FileName)
+        target = os.path.join(dest, rel)
+        stem, ext = os.path.splitext(target)
+        n = 1
+        while True:
+            if _norm(target) not in taken:
+                if not os.path.exists(target):
+                    break
+                if _same_bytes(target, d.FileName):
+                    break  # added before, unchanged
+            n += 1
+            target = "%s (%d)%s" % (stem, n, ext)
+        taken.add(_norm(target))
+        targets[key] = target
+
+    # A link is written relative to where the linked document is when the linking one is
+    # saved: the documents linked to go first.
+    order, seen = [], set()
+
+    def visit(key):
+        if key in seen:
+            return
+        seen.add(key)
+        for dep in docs[key].getDependentDocuments(False):
+            k = _norm(dep.FileName) if dep.FileName else None
+            if k in docs and k != key:
+                visit(k)
+        order.append(key)
+
+    for key in sorted(docs):
+        visit(key)
+    # Asked before anything is saved: a saved copy no longer has its source's file name.
+    links_out = {key: _links_out(docs[key], outside) for key in docs}
+    saved = []
+    for key in order:
+        d = docs[key]
+        if key in reuse:
+            out["reused"].append({"from": d.FileName, "to": reuse[key]})
+            continue
+        if key not in outside:
+            if links_out[key]:
+                _, gui = read_gui_document(d.FileName)
+                save_document(d)
+                restore_gui_files(d.FileName, gui)
+                out["relinked"].append(d.FileName)
+                saved.append(d.FileName)
+            continue
+        target = targets[key]
+        source = d.FileName
+        if os.path.exists(target) and _same_bytes(target, source) and not links_out[key]:
+            # Already there, as it is: what links to it is pointed at it below.
+            reuse[key] = target
+            out["reused"].append({"from": source, "to": target})
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        _, gui = read_gui_document(source)
+        save_document(d, target)
+        restore_gui_files(target, gui)
+        out["copied"].append({"from": source, "to": target})
+        saved.append(target)
+    # A document not copied again was not saved where its copy is: FreeCAD wrote the links to
+    # it as links to its source. Point them at the copy.
+    if reuse:
+        for path in saved:
+            relink_file(path, reuse)
+
+
+def relink_file(path, moved):
+    """Rewrite the links of a saved document ({normalised file it links to: file to link to
+    instead}) in its Document.xml, as FreeCAD writes them: <XLink file="..."> relative to the
+    document's folder."""
+    folder = os.path.dirname(os.path.abspath(path))
+
+    def swap(m):
+        value = html.unescape(m.group(2))
+        if not value:
+            return m.group(0)
+        target = value if os.path.isabs(value) else os.path.join(folder, value)
+        new = moved.get(_norm(target))
+        if new is None:
+            return m.group(0)
+        try:
+            rel = os.path.relpath(new, folder).replace(os.sep, "/")
+        except ValueError:  # another drive
+            rel = os.path.abspath(new).replace(os.sep, "/")
+        return m.group(1) + _xml_attr(rel) + m.group(3)
+
+    with zipfile.ZipFile(path) as z:
+        entries = [(info, z.read(info.filename)) for info in z.infolist()]
+    changed = False
+    for i, (info, data) in enumerate(entries):
+        if info.filename != "Document.xml":
+            continue
+        text = data.decode("utf-8")
+        new = re.sub(r'(<XLink\b[^>]*?\bfile=")([^"]*)(")', swap, text)
+        if new != text:
+            entries[i] = (info, new.encode("utf-8"))
+            changed = True
+    if not changed:
+        return
+    tmp = path + ".relink"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for info, data in entries:
+            z.writestr(info, data)
+    os.replace(tmp, path)
+    clear_errno()
+
+
+def _xml_attr(text):
+    return html.escape(text, quote=True)
+
+
+def _links_out(doc, outside):
+    """The document links to one of the documents being copied: its copy must be written again
+    to link to theirs."""
+    return any(d.FileName and _norm(d.FileName) in outside for d in doc.getDependentDocuments(False) if d is not doc)
 
 
 # ---- transport -------------------------------------------------------------------------
@@ -4801,7 +5127,9 @@ def serve_tessellator(addr):
 
 
 addr = os.environ.get("VIBECAD_ADDR")
-if addr and os.environ.get("VIBECAD_ROLE") == "tessellator":
+if os.environ.get("VIBECAD_ROLE") == "copy":
+    copy_documents(os.environ["VIBECAD_JOB"])
+elif addr and os.environ.get("VIBECAD_ROLE") == "tessellator":
     serve_tessellator(addr)
 elif addr:
     serve(addr)

@@ -51,7 +51,7 @@ pub struct ProjectView {
     /// The open document is an older version's read-only copy: its short id and summary.
     version: Option<(String, String)>,
     /// The version being opened, until the worker answers.
-    opening_version: Option<(String, String)>,
+    pub(super) opening_version: Option<(String, String)>,
     compare: Option<Compare>,
     /// What waits for the agent's work to be saved on its branch (see `save_agent_work_first`).
     queued: Option<Do>,
@@ -84,6 +84,8 @@ struct Compare {
 
 enum Do {
     Open(String),
+    /// Pick documents to add to the project.
+    AddFiles,
     SetRoot(String),
     Switch(String),
     NewBranch(String),
@@ -166,6 +168,21 @@ fn version_of_copy(p: &Path) -> Option<String> {
     Some(id.chars().take(7).collect())
 }
 
+/// Documents being added to a project (see `add_to_project`).
+pub(super) struct Adding {
+    project: PathBuf,
+    picked: usize,
+    rx: std::sync::mpsc::Receiver<Result<crate::project_add::Added, String>>,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+        if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() }
+    };
+    norm(a) == norm(b)
+}
+
 fn ask(text: &str) -> bool {
     rfd::MessageDialog::new()
         .set_title("VibeCAD")
@@ -219,7 +236,7 @@ impl App {
         }
     }
 
-    fn set_project(&mut self, project: Project) {
+    pub(super) fn set_project(&mut self, project: Project) {
         Project::prune_versions(KEEP_VERSIONS);
         let mut view = ProjectView::new(project);
         if let Err(e) = view.read() {
@@ -431,6 +448,65 @@ impl App {
         })
     }
 
+    /// Ask which documents to add to the project, then add them.
+    pub(super) fn pick_files_to_add(&mut self, project: PathBuf) {
+        if let Some(files) = rfd::FileDialog::new().set_title("Add to the project").add_filter("FreeCAD document", &["FCStd", "fcstd", "FCSTD"]).pick_files() {
+            self.add_to_project(project, files);
+        }
+    }
+
+    /// Add documents to a project on a thread (see project_add.rs); `take_added` reports it.
+    pub(super) fn add_to_project(&mut self, project: PathBuf, files: Vec<PathBuf>) {
+        if self.adding.is_some() {
+            self.info = Some("still adding the last files: try again when that is done".into());
+            return;
+        }
+        if let Some(f) = files.iter().find(|f| !crate::project_add::addable(f)) {
+            self.error = Some(format!("{} is not a FreeCAD document: only .FCStd files go into a project", f.display()));
+            return;
+        }
+        // The copy is made of the file: what is not saved is not in it.
+        let unsaved = self.modified && self.doc_path.as_ref().is_some_and(|d| files.iter().any(|f| same_path(f, d)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        let (p, list) = (project.clone(), files.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::project_add::add_files(&p, &list).map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        let names: Vec<String> = files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        self.info = Some(format!(
+            "adding {} to the project…{}",
+            names.join(", "),
+            if unsaved { " (as saved: the open document's unsaved changes are not in the copy)" } else { "" }
+        ));
+        self.adding = Some(Adding { project, picked: files.len(), rx });
+    }
+
+    /// Documents added to a project: say what happened, and show the project as it is now.
+    pub(super) fn take_added(&mut self) {
+        let Some(a) = &self.adding else { return };
+        let result = match a.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("adding stopped".into()),
+        };
+        let a = self.adding.take().expect("checked above");
+        match result {
+            Ok(added) => {
+                self.info = Some(format!("Added to the project: {}", added.summary(a.picked)));
+                if let Some(p) = self.project.as_mut().filter(|p| p.project.file == a.project) {
+                    // The metafile may name a main document now.
+                    if let Ok(fresh) = Project::open(&a.project) {
+                        p.project = fresh;
+                    }
+                    p.read_at = None;
+                }
+            }
+            Err(e) => self.error = Some(format!("could not add to the project: {e}")),
+        }
+    }
+
     /// Read the project's state again when something changed it, shown or not.
     pub(super) fn project_tick(&mut self) {
         if !self.busy()
@@ -489,6 +565,10 @@ impl App {
     fn project_do(&mut self, d: Do) {
         let Some(p) = self.project.as_mut() else { return };
         match d {
+            Do::AddFiles => {
+                let file = p.project.file.clone();
+                self.pick_files_to_add(file);
+            }
             Do::Open(rel) => {
                 let path = p.project.abs(&rel);
                 if self.doc_path.as_deref() != Some(path.as_path()) && self.may_discard() {
@@ -577,6 +657,10 @@ impl App {
     fn checkout_blocked(&mut self) -> bool {
         if self.busy() || !self.agent_jobs.is_empty() {
             self.error = Some("FreeCAD is still busy (saving, loading, editing or checking): try again in a moment".into());
+            return true;
+        }
+        if self.adding.is_some() {
+            self.error = Some("files are being added to the project: try again when that is done".into());
             return true;
         }
         false
@@ -993,6 +1077,13 @@ fn files_section(ui: &mut egui::Ui, p: &mut ProjectView, doc: Option<&Path>, tod
     let open_rel = doc.and_then(|d| p.project.rel(d));
     let root = p.project.meta.root.clone();
     egui::CollapsingHeader::new(RichText::new("Files").strong()).default_open(true).show(ui, |ui| {
+        if ui
+            .button("Add files…")
+            .on_hover_text("Copy FreeCAD documents into the project, with the documents they link to, and commit them")
+            .clicked()
+        {
+            todo.push(Do::AddFiles);
+        }
         if p.files.is_empty() {
             ui.weak("The folder is empty.");
         }

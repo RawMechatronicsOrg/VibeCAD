@@ -154,7 +154,7 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
         if let Some(sk) = &s.sketch {
             let _ = ui.selectable_label(true, RichText::new(format!("SKETCH · {}", sk.label)).small().strong().color(Color32::from_rgb(230, 140, 50)));
         }
-        if ui.selectable_label(s.home, RichText::new("HOME").small().strong()).on_hover_text("New, open, and the documents opened lately").clicked() && !s.home {
+        if home_tab(ui, s.home).clicked() {
             out.push(Action::Home);
         }
         for (t, name) in [(Tab::File, "FILE"), (Tab::Edit, "EDIT"), (Tab::View, "VIEW"), (Tab::Scan, "SCAN"), (Tab::Agentic, "AGENTIC")] {
@@ -454,6 +454,8 @@ fn group(ui: &mut egui::Ui, caption: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// Ribbon icons, drawn with lines so they do not depend on what the fonts contain.
 #[derive(Clone, Copy)]
 enum Icon {
+    /// A house: the home screen.
+    Home,
     /// A sheet with a plus: a new document.
     New,
     Open,
@@ -538,6 +540,28 @@ fn small_button(ui: &mut egui::Ui, out: &mut Vec<Action>, action: Action, icon: 
     }
 }
 
+/// The ribbon's first tab, there in every mode: a house and HOME. Clicked on the home screen, it
+/// goes back from a project to the list.
+fn home_tab(ui: &mut egui::Ui, selected: bool) -> egui::Response {
+    let text = egui::WidgetText::from(RichText::new("HOME").small().strong()).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Small);
+    let icon = 14.0;
+    let pad = ui.spacing().button_padding;
+    let size = vec2(icon + 4.0 + text.size().x, icon.max(text.size().y)) + pad * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, "HOME"));
+    if ui.is_rect_visible(rect) {
+        let v = ui.style().interact_selectable(&resp, selected);
+        if selected || resp.hovered() || resp.has_focus() {
+            ui.painter().rect(rect.expand(v.expansion), v.corner_radius, v.weak_bg_fill, v.bg_stroke, egui::StrokeKind::Inside);
+        }
+        let color = if selected { v.text_color() } else { ui.visuals().selection.bg_fill };
+        let at = rect.min + pad;
+        paint_icon(ui.painter(), Rect::from_min_size(pos2(at.x, rect.center().y - icon / 2.0), vec2(icon, icon)), Icon::Home, color);
+        ui.painter().galley(pos2(at.x + icon + 4.0, rect.center().y - text.size().y / 2.0), text, color);
+    }
+    resp.on_hover_text("Home: new, open, projects and the documents opened lately")
+}
+
 fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
     let s = Stroke::new(1.5, c);
     let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
@@ -556,6 +580,11 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         }).collect()
     };
     match icon {
+        Icon::Home => {
+            poly(&[(0.08, 0.5), (0.5, 0.1), (0.92, 0.5)], false);
+            poly(&[(0.2, 0.4), (0.2, 0.9), (0.8, 0.9), (0.8, 0.4)], false);
+            poly(&[(0.42, 0.9), (0.42, 0.62), (0.58, 0.62), (0.58, 0.9)], false);
+        }
         Icon::New => {
             poly(&[(0.2, 0.08), (0.6, 0.08), (0.8, 0.28), (0.8, 0.92), (0.2, 0.92)], true);
             poly(&[(0.6, 0.08), (0.6, 0.28), (0.8, 0.28)], false);

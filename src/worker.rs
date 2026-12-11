@@ -283,6 +283,49 @@ fn private_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Run the worker script once in a FreeCAD of its own, in `role` (see the end of the script),
+/// with `env`, and wait for it to end, at most `limit`: then it is stopped. Its output goes
+/// nowhere: the role writes its answer to a file it was given.
+pub fn run_role(role: &str, env: &[(&str, &std::ffi::OsStr)], limit: Duration) -> Result<()> {
+    let exe = find_freecad()?;
+    let dir = private_dir()?;
+    let script = dir.join("vibecad_worker.py");
+    let result = (|| {
+        std::fs::write(&script, WORKER_SCRIPT)?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg(&script).env("VIBECAD_ROLE", role).env("VIBECAD_FREECAD_CMD", &exe).env_remove("VIBECAD_ADDR");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("starting {}", exe.display()))?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("FreeCAD took longer than {} s and was stopped", limit.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if !status.success() {
+            bail!("FreeCAD ended with {status}");
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// Start a headless FreeCAD on the worker script, told to connect to the returned listener
 /// with the returned token; the script's private directory goes once it has connected.
 fn spawn_freecad(

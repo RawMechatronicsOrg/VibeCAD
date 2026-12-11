@@ -8,7 +8,7 @@
 //! FreeCAD documents are zip archives, so nothing is ever merged inside a file: a merge takes
 //! each file whole from one side or the other.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -81,6 +81,38 @@ pub struct CommitInfo {
     /// The project files (relative to the project folder) changed against the first parent; every
     /// file for the first commit.
     pub files: Vec<String>,
+}
+
+/// One commit of the project's graph of branches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphCommit {
+    /// The full id, in hexadecimal.
+    pub id: String,
+    pub short: String,
+    pub summary: String,
+    pub author: String,
+    /// Unix seconds.
+    pub time: i64,
+    /// The full ids of its parents, the first parent first.
+    pub parents: Vec<String>,
+    /// The project files changed against the first parent; every file for the first commit.
+    pub files: Vec<String>,
+    /// The id of the project folder's tree in the commit: commits that did not change the
+    /// project share it. Empty when the project's folder was not there yet.
+    pub tree: String,
+}
+
+/// Every local branch's commits, for drawing them side by side.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graph {
+    /// Oldest first; a commit always comes after its parents.
+    pub commits: Vec<GraphCommit>,
+    /// Each branch's name and the full id of its last commit, by name.
+    pub branches: Vec<(String, String)>,
+    /// The branch the folder holds; None on a detached HEAD.
+    pub current: Option<String>,
+    /// HEAD's commit.
+    pub head: Option<String>,
 }
 
 /// What merging another branch into the current one would do.
@@ -195,6 +227,43 @@ impl Project {
         write_meta(&self.file, &self.meta)
     }
 
+    /// Documents from outside copied into the repository (see project_add.rs): each source
+    /// file's copy, both absolute; the copies that are gone are left out. Kept in the
+    /// repository's git folder: it is about files of this computer, never committed.
+    pub fn copies(&self) -> BTreeMap<String, PathBuf> {
+        let read = || -> Option<BTreeMap<String, String>> { serde_json::from_slice(&fs::read(self.copies_file()).ok()?).ok() };
+        read()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(source, copy)| (source, copy.split('/').fold(self.workdir.clone(), |p, part| p.join(part))))
+            .filter(|(_, copy)| copy.is_file())
+            .collect()
+    }
+
+    /// Note copies made: (source file, its copy in the repository's folder).
+    pub fn remember_copies(&self, made: &[(PathBuf, PathBuf)]) -> Result<()> {
+        let mut all: BTreeMap<String, String> =
+            fs::read(self.copies_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for (source, copy) in made {
+            let copy = canonical(copy)?;
+            let Ok(rel) = copy.strip_prefix(&self.workdir) else { continue };
+            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            all.insert(source.to_string_lossy().into_owned(), rel);
+        }
+        let file = self.copies_file();
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = file.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
+        fs::rename(&tmp, &file)?;
+        Ok(())
+    }
+
+    fn copies_file(&self) -> PathBuf {
+        self.repo.path().join("vibecad").join("copies.json")
+    }
+
     /// The working folder of the project's repository: the project folder, or a folder above it.
     pub fn repository(&self) -> PathBuf {
         self.workdir.clone()
@@ -244,6 +313,42 @@ impl Project {
         walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
         walk.push_head()?;
         walk.take(limit).map(|id| self.commit_info(&self.repo.find_commit(id?)?)).collect()
+    }
+
+    /// The commits of every local branch, at most the newest `limit`.
+    pub fn graph(&self, limit: usize) -> Result<Graph> {
+        let mut graph = Graph { current: self.branch(), head: self.head_id(), ..Graph::default() };
+        let mut walk = self.repo.revwalk()?;
+        walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
+        for branch in self.repo.branches(Some(BranchType::Local))? {
+            let (branch, _) = branch?;
+            let (Some(name), Some(tip)) = (branch.name()?.map(str::to_string), branch.get().target()) else { continue };
+            walk.push(tip)?;
+            graph.branches.push((name, tip.to_string()));
+        }
+        graph.branches.sort();
+        if let Ok(head) = self.repo.refname_to_id("HEAD") {
+            walk.push(head)?; // a detached HEAD's commits too
+        }
+        for id in walk.take(limit) {
+            let commit = self.repo.find_commit(id?)?;
+            // A shallow clone's oldest commit names a parent that is not there: as the first.
+            let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+            let changed = self.changed(parent_tree.as_ref(), &commit.tree()?)?;
+            let tree = self.project_tree(&commit)?.map(|t| t.id().to_string()).unwrap_or_default();
+            graph.commits.push(GraphCommit {
+                id: commit.id().to_string(),
+                short: short_id(commit.id()),
+                summary: commit.summary().ok().flatten().unwrap_or_default().to_string(),
+                author: commit.author().name().unwrap_or_default().to_string(),
+                time: commit.time().seconds(),
+                parents: commit.parent_ids().map(|p| p.to_string()).collect(),
+                files: changed.iter().filter_map(|path| self.project_rel(path)).collect(),
+                tree,
+            });
+        }
+        graph.commits.reverse();
+        Ok(graph)
     }
 
     /// Commit on HEAD, which may have no commit yet. `paths` are the project files to commit;
@@ -364,7 +469,8 @@ impl Project {
         let tree = self
             .project_tree(&commit)?
             .ok_or_else(|| anyhow!("The project did not exist yet in the version {}", &id[..7]))?;
-        let staging = versions.join(format!("{id}.partial-{}", std::process::id()));
+        // Of this call alone: two threads may write the same version at once.
+        let staging = versions.join(format!("{id}.partial-{}-{}", std::process::id(), crate::worker::random_hex(1)));
         if staging.exists() {
             remove_version(&staging)?;
         }
@@ -380,6 +486,17 @@ impl Project {
             }
             Err(error) => Err(error).with_context(|| format!("Could not move the version to {}", target.display())),
         }
+    }
+
+    /// The project's files as they were in `commit`, written into the folder `dir` (made if need
+    /// be), which stands for the project's folder. For a reader that removes it when done.
+    pub fn write_version(&self, commit: &str, dir: &Path) -> Result<()> {
+        let commit = self.find_commit(commit)?;
+        let tree = self
+            .project_tree(&commit)?
+            .ok_or_else(|| anyhow!("The project did not exist yet in the version {}", short_id(commit.id())))?;
+        fs::create_dir_all(dir).with_context(|| format!("Could not create the folder {}", dir.display()))?;
+        self.write_tree(&tree, dir)
     }
 
     /// What merging the branch (or any git revision) `theirs` into the current branch would do.
@@ -879,6 +996,26 @@ fn add_lines(file: &Path, lines: &[&str]) -> Result<()> {
 }
 
 /// A path in its canonical form, without the `\\?\` that Windows' canonical paths start with.
+/// A path as `Project::open` keeps its file: canonical, without Windows' `\\?\` prefix.
+pub fn canonical_path(path: &Path) -> Option<PathBuf> {
+    canonical(path).ok()
+}
+
+/// The id of the tree of the project folder holding the metafile `file` in its repository's
+/// HEAD commit (what `GraphCommit::tree` holds), read without changing anything.
+pub fn head_tree(file: &Path) -> Option<String> {
+    let dir = file.parent()?;
+    let repo = Repository::discover(dir).ok()?;
+    let workdir = canonical(repo.workdir()?).ok()?;
+    let tree = repo.head().ok()?.peel_to_commit().ok()?.tree().ok()?;
+    let rel = dir.strip_prefix(&workdir).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some(tree.id().to_string());
+    }
+    let entry = tree.get_path(rel).ok()?;
+    (entry.kind() == Some(ObjectType::Tree)).then(|| entry.id().to_string())
+}
+
 fn canonical(path: &Path) -> Result<PathBuf> {
     let path = fs::canonicalize(path).with_context(|| format!("Could not find {}", path.display()))?;
     Ok(match path.to_str() {
@@ -1075,6 +1212,34 @@ mod tests {
         assert!(error.contains("1 file has changes that are not committed: a.FCStd"), "{error}");
         assert_eq!(read(&project.abs("a.FCStd")), document("unsaved"));
         assert!(project.switch("nowhere").is_err());
+    }
+
+    #[test]
+    fn the_graph_holds_every_branch_oldest_first() {
+        let scratch = Scratch::new("graph");
+        let project = demo(&scratch);
+        let main = project.branch().unwrap();
+        project.create_branch("idea", true).unwrap();
+        write(&project.abs("a.FCStd"), "a-idea");
+        let idea = project.commit(None, "Idea").unwrap().unwrap();
+        project.switch(&main).unwrap();
+        write(&project.abs("parts/b.FCStd"), "b2");
+        let second = project.commit(None, "Second").unwrap().unwrap();
+
+        let g = project.graph(100).unwrap();
+        assert_eq!(g.current.as_deref(), Some(main.as_str()));
+        assert_eq!(g.head.as_deref(), Some(second.as_str()));
+        assert_eq!(g.branches, { let mut b = vec![("idea".to_string(), idea.clone()), (main.clone(), second.clone())]; b.sort(); b });
+        assert_eq!(g.commits.len(), 3);
+        let first = &g.commits[0];
+        assert!(first.parents.is_empty());
+        for c in &g.commits[1..] {
+            assert_eq!(c.parents, std::slice::from_ref(&first.id));
+        }
+        let by_id = |id: &str| g.commits.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(by_id(&idea).files, ["a.FCStd"]);
+        assert_eq!(by_id(&second).summary, "Second");
+        assert_eq!(project.graph(2).unwrap().commits.len(), 2, "the newest within the limit");
     }
 
     #[test]

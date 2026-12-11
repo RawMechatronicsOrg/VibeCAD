@@ -26,7 +26,18 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// A project's metafile rather than a document.
+    pub fn is_project(&self) -> bool {
+        self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::project::EXTENSION))
+    }
+
+    /// The project's name, or the document's file name without its extension.
     pub fn name(&self) -> String {
+        if self.is_project()
+            && let Some(name) = &self.project
+        {
+            return name.clone();
+        }
         self.path.file_stem().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
     }
 
@@ -187,6 +198,18 @@ pub fn thumbnail_file(doc: &Path) -> Option<PathBuf> {
     if cfg!(windows) {
         key = key.to_lowercase();
     }
+    picture_file(&key)
+}
+
+/// The key of the picture of a project's main document `root` at a commit (see
+/// app/project_home.rs).
+pub fn commit_picture_key(project_file: &Path, commit: &str, root: &str) -> String {
+    format!("{}#{commit}#{root}", project_file.display())
+}
+
+/// Where a picture named by `key` is kept: a document's path, or a project's commit (see
+/// app/project_home.rs).
+pub fn picture_file(key: &str) -> Option<PathBuf> {
     // FNV-1a: stable between runs and Rust versions, unlike the standard library's hasher.
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     Some(thumbnail_dir()?.join(format!("{hash:016x}.png")))
@@ -250,21 +273,29 @@ fn framed(w: usize, h: usize, content: Option<[f32; 4]>, aspect: f64) -> (usize,
 pub fn keep_thumbnail(doc: &Path, w: usize, h: usize, rgba: &[u8], content: Option<[f32; 4]>) -> Option<Vec<u8>> {
     let rgb = shrink(w, h, rgba, content)?;
     let file = thumbnail_file(doc)?;
-    let picture = crate::agent::Picture { width: THUMB.0, height: THUMB.1, rgb: rgb.clone() };
-    std::thread::spawn(move || {
-        let png = picture.png();
-        if png.is_empty() {
-            return;
-        }
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = file.with_extension("png.tmp");
-        if std::fs::write(&tmp, png).is_ok() {
-            let _ = std::fs::rename(&tmp, &file);
-        }
-    });
+    let copy = rgb.clone();
+    std::thread::spawn(move || write_picture(&file, THUMB.0, THUMB.1, copy));
     Some(rgb)
+}
+
+/// An RGB picture written as a PNG, whole or not at all.
+pub fn write_picture(file: &Path, width: usize, height: usize, rgb: Vec<u8>) {
+    let png = crate::agent::Picture { width, height, rgb }.png();
+    if png.is_empty() {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = file.with_extension("png.tmp");
+    if std::fs::write(&tmp, png).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    }
+}
+
+/// A picture kept in a file, as RGBA.
+pub fn read_picture(file: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    decode_png(&std::fs::read(file).ok()?)
 }
 
 /// No picture is kept for the document, or the file was written after it.
@@ -278,6 +309,19 @@ pub fn thumbnail_stale(doc: &Path) -> bool {
 
 /// A document's picture as RGBA: the one kept here, else the one in the FCStd.
 pub fn load_thumbnail(doc: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    // A project shows its main document; else the picture of its last commit, made when its
+    // history was shown.
+    // Only read: opening the project would start a repository for a folder that has none.
+    if doc.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::project::EXTENSION)) {
+        let meta: crate::project::Meta = serde_json::from_slice(&std::fs::read(doc).ok()?).ok()?;
+        let root = meta.root?;
+        let dir = doc.parent()?;
+        return load_thumbnail(&root.split('/').fold(dir.to_owned(), |p, part| p.join(part))).or_else(|| {
+            let file = crate::project::canonical_path(doc)?;
+            let tree = crate::project::head_tree(&file)?;
+            read_picture(&picture_file(&commit_picture_key(&file, &tree, &root))?)
+        });
+    }
     let png = thumbnail_file(doc).and_then(|f| std::fs::read(f).ok()).or_else(|| fcstd_thumbnail(doc))?;
     decode_png(&png)
 }

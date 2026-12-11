@@ -410,6 +410,33 @@ def _shape_color_vp(name, packed):
             '</Properties></ViewProvider>' % (name, packed))
 
 
+def check_version_meshes(cl):
+    """A project's commit pictures and part diffs: two saved versions of a box opened beside
+    another document, as meshes, and what grew between them, while the open one stays put."""
+    out = tempfile.mkdtemp(prefix="vibecad-vm-")
+    a, b = os.path.join(out, "a.FCStd"), os.path.join(out, "b.FCStd")
+    cl.call("new")
+    box = cl.call("primitive", kind="box", length=10, width=10, height=10)[0]["created"]
+    cl.call("save_as", path=a)
+    cl.call("set_prop", obj=box, prop="Length", value=20.0)
+    cl.call("save_as", path=b)
+    cl.call("new")
+    bodies = cl.call("version_meshes", path=b)[0]["bodies"]
+    assert len(bodies) == 1, bodies
+    m = bodies[0]["mesh"]
+    assert len(m["points"]) % 3 == 0 and len(m["triangles"]) % 3 == 0 and len(m["triangles"]) >= 36, m
+    xs = m["points"][0::3]
+    assert abs(max(xs) - min(xs) - 20) < 1e-6, (min(xs), max(xs))
+    d = cl.call("version_meshes", path=b, before=a)[0]["bodies"]
+    assert len(d) == 1 and d[0]["change"] == "changed" and abs(d[0]["delta_volume"] - 1000) < 1e-6, d
+    assert min(d[0]["added"]["points"][0::3]) >= 10 - 1e-6, "the added part is the new half"
+    assert "removed" not in d[0], d[0].keys()
+    assert cl.call("version_meshes", path=b, before=b)[0]["bodies"] == [], "a version against itself"
+    assert not cl.call("tree")[0].get("roots"), "the open document is the empty one still"
+    shutil.rmtree(out, ignore_errors=True)
+    print("version meshes: a box and the half it grew by")
+
+
 def check_linked_colors(cl):
     """Links to parts in another document show those parts' colours (an assembly made of files):
     a link to one part its colour, a link to an App::Part each visible member's, in order."""
@@ -575,6 +602,7 @@ def main(paths):
         print("still serving after NaN:", ok["ok"])
     check_new_document(cl)
     check_moved_parts(cl)
+    check_version_meshes(cl)
     check_linked_colors(cl)
     cl.close()
 

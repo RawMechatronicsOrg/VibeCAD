@@ -138,6 +138,28 @@ first match. HOME in the ribbon comes back here with the document still open; an
 Esc, goes back to it. Dropping an FCStd or a `.vibecad` project anywhere on the window opens it.
 The list is `recent.json` beside the settings.
 
+Projects are listed apart from documents of their own: a document saved in a project's folder
+puts the project at the top of the list, not the document. Clicking a project's card shows its
+history in place of the list: its branches side by side, left to right, oldest commit first, each
+commit a card with a picture of the project's main document as that commit has it. Pick a commit
+to see the parts it changed against the commit before it, each drawn as it is now with what the
+commit added in green and what it removed in red; a part made or deleted is all green or all red.
+Open this version opens that commit's document read-only; Open project opens the folder's
+current one. The pictures are made one at a time in the background (FreeCAD reads each version
+beside the open document, which stays as it was) and kept in the cache folder by commit. HOME is
+there in every mode; on the home screen it goes back from a project to the list.
+
+Add files… (on a project's history, or in the project panel's Files), or dropping FCStd files on
+a project's history, adds FreeCAD documents to the project and commits them. A document is copied
+in with every document it links to that is not in the project yet (an assembly brings its
+parts), keeping their places relative to each other, and the copies link to each other, so the
+project needs nothing outside its folder. A document copied in before is not copied again, even
+for another assembly: what links to it links to that copy. A name already taken gets " (2)";
+nothing in the project is overwritten, and the source files are only read. A document already in
+the project that linked to files outside it is saved again to link to their copies. The first
+document added to a project without a main document becomes it. The copying runs in a FreeCAD of
+its own, so the open document is not touched; what it has not saved is not in the copy.
+
 The window follows the layout of the big CAD tools: a ribbon on top (FILE, EDIT, VIEW), the 3D
 view under it filling the window, the model tree and the properties of the selected object as
 translucent panels floating over the view (fold them by their header), and a view cube in the

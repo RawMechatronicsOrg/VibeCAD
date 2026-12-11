@@ -1,6 +1,8 @@
 //! The home screen: what the window shows before a document is open, and whenever HOME is
 //! picked. Buttons for a new document, opening one and making a project; the documents opened
-//! lately as cards with their pictures (see recent.rs), newest first, pinned ones above.
+//! lately as cards with their pictures (see recent.rs): projects apart from documents of their
+//! own, newest first, pinned ones first. A project's card shows its history in the main area
+//! (see project_home.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use std::sync::mpsc;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, TextWrapMode, pos2, vec2};
 
 use super::App;
+use super::project_home::{ProjectAction, ProjectScreen};
 use crate::recent::{self, Entry, Recent};
 
 /// Cards are at least this wide; a row's cards grow to fill it.
@@ -19,7 +22,7 @@ const CARD_GAP: f32 = 16.0;
 const CARD_TEXT: f32 = 58.0;
 const SIDEBAR: f32 = 248.0;
 /// The primary actions' blue, readable with white text in both themes.
-const ACCENT: Color32 = Color32::from_rgb(0, 110, 210);
+pub(super) const ACCENT: Color32 = Color32::from_rgb(0, 110, 210);
 
 enum Picture {
     Loading,
@@ -33,6 +36,8 @@ type Loaded = (PathBuf, Option<(usize, usize, Vec<u8>)>);
 pub struct Home {
     pub shown: bool,
     pub recent: Recent,
+    /// The project the main area shows instead of the list (see project_home.rs).
+    pub project: Option<ProjectScreen>,
     search: String,
     pictures: HashMap<PathBuf, Picture>,
     /// Whether each document's file is there, looked at when the screen is shown.
@@ -52,6 +57,9 @@ pub enum HomeAction {
     /// Back to the open document.
     Back,
     OpenRecent(PathBuf),
+    /// A project's card: its history in the main area.
+    ShowProject(PathBuf),
+    Project(ProjectAction),
     Pin(PathBuf, bool),
     Remove(PathBuf),
     Reveal(PathBuf),
@@ -84,7 +92,7 @@ impl Home {
                 }
             })
             .ok();
-        Home { shown, recent, search: String::new(), pictures: HashMap::new(), exists: HashMap::new(), to_loader, from_loader, ctx: ctx.clone() }
+        Home { shown, recent, project: None, search: String::new(), pictures: HashMap::new(), exists: HashMap::new(), to_loader, from_loader, ctx: ctx.clone() }
     }
 
     /// Shown again: files may have come or gone, and other programs may have saved pictures.
@@ -146,7 +154,10 @@ impl Home {
         ui.painter().rect_filled(side, 0.0, v.faint_bg_color);
         ui.painter().line_segment([side.right_top(), side.right_bottom()], v.widgets.noninteractive.bg_stroke);
         ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(vec2(20.0, 24.0))), |ui| self.sidebar(ui, status, &mut out));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(main.shrink2(vec2(32.0, 24.0))), |ui| self.recent_list(ui, &mut out));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(main.shrink2(vec2(32.0, 24.0))), |ui| match self.project.as_mut() {
+            Some(project) => out.extend(project.ui(ui).into_iter().map(HomeAction::Project)),
+            None => self.recent_list(ui, &mut out),
+        });
         ui.allocate_rect(full, Sense::hover());
         out
     }
@@ -213,7 +224,7 @@ impl Home {
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && let Some(e) = self.matching().next()
                     {
-                        out.push(HomeAction::OpenRecent(e.path.clone()));
+                        out.push(open_action(e));
                     }
                 }
             });
@@ -230,8 +241,11 @@ impl Home {
         }
         let now = recent::now();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let (pinned, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.pinned);
-            for (title, group) in [("PINNED", pinned), ("LATELY", rest)] {
+            // Projects, then documents of their own; pinned ones first in each.
+            let (mut projects, mut files): (Vec<_>, Vec<_>) = entries.into_iter().partition(Entry::is_project);
+            projects.sort_by_key(|e| !e.pinned);
+            files.sort_by_key(|e| !e.pinned);
+            for (title, group) in [("PROJECTS", projects), ("FILES", files)] {
                 if group.is_empty() {
                     continue;
                 }
@@ -290,11 +304,12 @@ impl Home {
         let p = ui.painter();
         p.line_segment([pic.left_bottom(), pic.right_bottom()], v.widgets.noninteractive.bg_stroke);
         // The badges over the picture's top corners.
-        if let Some(project) = &e.project {
-            badge(ui, pic.left_top() + vec2(8.0, 8.0), &format!("Project · {project}"), accent);
+        let label = if e.is_project() { Some("Project".to_string()) } else { e.project.as_ref().map(|p| format!("Project · {p}")) };
+        if let Some(label) = &label {
+            badge(ui, pic.left_top() + vec2(8.0, 8.0), label, accent);
         }
         if !there {
-            badge(ui, pic.left_top() + vec2(8.0, if e.project.is_some() { 32.0 } else { 8.0 }), "not found", Color32::from_rgb(190, 60, 50));
+            badge(ui, pic.left_top() + vec2(8.0, if label.is_some() { 32.0 } else { 8.0 }), "not found", Color32::from_rgb(190, 60, 50));
         }
         // The pin: always shown on a pinned card, on the others while the pointer is over it.
         let pin = Rect::from_center_size(pic.right_top() + vec2(-18.0, 18.0), vec2(26.0, 26.0));
@@ -318,11 +333,15 @@ impl Home {
         if pin_resp.clicked() {
             out.push(HomeAction::Pin(e.path.clone(), !e.pinned));
         } else if resp.clicked() {
-            out.push(HomeAction::OpenRecent(e.path.clone()));
+            out.push(open_action(e));
         }
         let resp = resp.on_hover_text(e.path.display().to_string());
         resp.context_menu(|ui| {
-            if ui.add_enabled(there, egui::Button::new("Open")).clicked() {
+            if ui.add_enabled(there, egui::Button::new(if e.is_project() { "History" } else { "Open" })).clicked() {
+                out.push(open_action(e));
+                ui.close();
+            }
+            if e.is_project() && ui.add_enabled(there, egui::Button::new("Open the project")).clicked() {
                 out.push(HomeAction::OpenRecent(e.path.clone()));
                 ui.close();
             }
@@ -345,6 +364,11 @@ impl Home {
             }
         });
     }
+}
+
+/// What clicking an entry does: a project shows its history, a document opens.
+fn open_action(e: &Entry) -> HomeAction {
+    if e.is_project() { HomeAction::ShowProject(e.path.clone()) } else { HomeAction::OpenRecent(e.path.clone()) }
 }
 
 fn empty_state(ui: &mut egui::Ui, out: &mut Vec<HomeAction>) {
@@ -469,6 +493,23 @@ impl App {
                         self.error = Some(format!("{} is not there any more: right-click its card to take it off the list", path.display()));
                     }
                 }
+                HomeAction::ShowProject(path) => {
+                    if !path.is_file() {
+                        self.error = Some(format!("{} is not there any more: right-click its card to take it off the list", path.display()));
+                    } else {
+                        match ProjectScreen::open(&path, ui.ctx()) {
+                            Ok(screen) => {
+                                // Opened from here: it goes to the top of the list.
+                                if let Some(e) = self.home.recent.touch(&screen.file, Some(screen.name().to_string())) {
+                                    self.error = Some(e);
+                                }
+                                self.home.project = Some(screen);
+                            }
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                }
+                HomeAction::Project(action) => self.project_action(action),
                 HomeAction::Pin(path, on) => self.error = self.home.recent.set_pinned(&path, on).or(self.error.take()),
                 HomeAction::Remove(path) => self.error = self.home.recent.remove(&path).or(self.error.take()),
                 HomeAction::Reveal(path) => {
@@ -507,6 +548,16 @@ impl App {
         if dropped.is_empty() {
             return;
         }
+        // Dropped on a project's history: FreeCAD documents go into the project.
+        if self.home.shown
+            && let Some(project) = self.home.project.as_ref().map(|p| p.file.clone())
+        {
+            let documents: Vec<PathBuf> = dropped.iter().filter(|p| crate::project_add::addable(p)).cloned().collect();
+            if !documents.is_empty() {
+                self.add_to_project(project, documents);
+                return;
+            }
+        }
         match dropped.into_iter().find(|p| openable(p)) {
             Some(path) => {
                 if self.may_discard() {
@@ -523,7 +574,9 @@ impl App {
         if hovered.is_empty() {
             return;
         }
+        let into = self.home.project.as_ref().filter(|_| self.home.shown).filter(|_| hovered.iter().any(|p| crate::project_add::addable(p)));
         let text = match hovered.iter().find(|p| openable(p)) {
+            _ if into.is_some() => format!("Add to {}: copied with the documents they link to", into.map(|p| p.name()).unwrap_or_default()),
             Some(p) => format!("Open {}", p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())),
             None => "Only .FCStd documents and .vibecad projects open here".into(),
         };
@@ -568,6 +621,12 @@ impl App {
         });
         if let Some(rgb) = recent::keep_thumbnail(&t.doc, w as usize, h as usize, &rgba, content) {
             self.home.set_picture(&t.doc, &rgb);
+            // A project's card shows its main document.
+            if let Some(view) = &self.project
+                && view.project.meta.root.as_deref().is_some_and(|root| view.project.rel(&t.doc).as_deref() == Some(root))
+            {
+                self.home.set_picture(&view.project.file, &rgb);
+            }
         }
     }
 
@@ -582,8 +641,13 @@ impl App {
         if self.attached.is_some() || super::project_panel::in_version_copy(path) {
             return;
         }
-        let project = self.project.as_ref().filter(|p| p.project.rel(path).is_some()).map(|p| p.project.meta.name.clone());
-        if let Some(e) = self.home.recent.touch(path, project) {
+        // A document of the open project is listed as the project: the home screen keeps
+        // projects and documents of their own apart.
+        let result = match self.project.as_ref().filter(|p| p.project.rel(path).is_some()) {
+            Some(p) => self.home.recent.touch(&p.project.file, Some(p.project.meta.name.clone())),
+            None => self.home.recent.touch(path, None),
+        };
+        if let Some(e) = result {
             self.error = Some(e);
         }
     }

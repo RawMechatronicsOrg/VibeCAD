@@ -26,6 +26,7 @@ use crate::worker::{Body, Event, Part, Progress, Worker};
 mod file_watch;
 mod handles;
 mod home;
+mod project_home;
 mod project_panel;
 mod scan_edit;
 mod scans;
@@ -73,6 +74,8 @@ enum Pending {
     Compare(String),
     /// A new empty document: after a checkout left the open one's file out.
     New,
+    /// Meshes of a project's version for the home screen's history (see project_home.rs).
+    Versions(project_home::Job),
 }
 
 /// A tool call of the agent waiting for the worker.
@@ -347,6 +350,8 @@ pub struct App {
     home: home::Home,
     /// The view is to be kept as a document's picture for the home screen.
     thumb: Option<Thumb>,
+    /// Documents being added to a project, on a thread (see project_add.rs).
+    adding: Option<project_panel::Adding>,
 }
 
 /// A picture of the view to take for the home screen, once the view shows the document.
@@ -466,6 +471,7 @@ impl App {
             agent_changed_since_save: false,
             home,
             thumb: None,
+            adding: None,
             update: if SelfTest::from_env().is_some() || in_freecad {
                 update::Check::default()
             } else {
@@ -543,8 +549,10 @@ impl App {
         self.error = None;
     }
 
+    /// FreeCAD works on something of the open document's. The home screen's history pictures
+    /// (`Pending::Versions`) read other files and leave the document alone, so they do not count.
     fn busy(&self) -> bool {
-        !self.pending.is_empty()
+        self.pending.values().any(|p| !matches!(p, Pending::Versions(_)))
     }
 
     // ---- actions ---------------------------------------------------------------------
@@ -895,6 +903,12 @@ impl App {
                     let Some(kind) = self.pending.remove(&r.id) else { continue };
                     match r.result {
                         Err(_) if matches!(kind, Pending::Edges(..) | Pending::Face(_) | Pending::Preview(..)) => self.on_geometry_error(&kind),
+                        // A picture that could not be made says so on its card, not in the banner.
+                        Err(e) if matches!(kind, Pending::Versions(_)) => {
+                            if let Pending::Versions(job) = kind {
+                                self.on_versions(r.id, job, Err(e));
+                            }
+                        }
                         Err(e) => {
                             if matches!(kind, Pending::Save(_)) {
                                 // A failed save may have written part of a file.
@@ -1052,6 +1066,7 @@ impl App {
                 Pending::AgentQuery => {}
                 Pending::LoadVersion(label) => self.on_version_loaded(id, label, &v),
                 Pending::Compare(label) => self.on_compared(id, label, v),
+                Pending::Versions(job) => self.on_versions(id, job, Ok(v)),
                 Pending::Validate => self.on_validated(id, &v),
                 Pending::SketchData => self.on_sketch_data(&v),
                 Pending::SketchEdit(adds) => self.on_sketch_edit(adds, &v),
@@ -1377,6 +1392,8 @@ impl App {
         }
         for a in actions {
             match a {
+                // HOME on the home screen goes back from a project's history to the list.
+                Action::Home if self.home.shown => self.home.project = None,
                 Action::Home => self.home.show(),
                 Action::LeaveHome => self.home.shown = false,
                 Action::New => self.new_document(),
@@ -3374,11 +3391,13 @@ impl eframe::App for App {
         }
         self.agent_calls(&ctx);
         self.project_tick();
+        self.take_added();
         self.reload_if_changed_on_disk();
         self.shortcuts(&ctx);
         self.open_dropped(&ctx);
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").resizable(false).show(ui, |ui| self.status_panel(ui));
+        self.project_screen_tick();
         if self.home.shown {
             egui::CentralPanel::default().show(ui, |ui| self.home_page(ui));
             self.drop_hint(&ctx);
