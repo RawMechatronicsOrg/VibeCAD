@@ -144,6 +144,33 @@ impl Tree {
         self.history = out.iter().map(|(f, _)| f.clone()).collect();
         self.owner = out.into_iter().collect();
     }
+
+    /// The rows from a root down to the one that shows `obj`: its own, or its body's when it is
+    /// a feature the tree leaves to the timeline. Walks the tree as `tree_node` draws it.
+    fn row_path(&self, obj: &str) -> Option<Vec<String>> {
+        fn walk(t: &Tree, name: &str, target: &str, depth: usize, seen: &mut HashSet<String>, path: &mut Vec<String>) -> bool {
+            let Some(n) = t.nodes.get(name) else { return false };
+            if depth > 32 || !seen.insert(name.to_string()) {
+                return false;
+            }
+            path.push(name.to_string());
+            if name == target || (n.kind != BODY && n.children.iter().any(|c| walk(t, c, target, depth + 1, seen, path))) {
+                return true;
+            }
+            path.pop();
+            false
+        }
+        let find = |target: &str| {
+            let (mut seen, mut path) = (HashSet::new(), Vec::new());
+            self.roots.iter().any(|r| walk(self, r, target, 0, &mut seen, &mut path)).then_some(path)
+        };
+        find(obj).or_else(|| find(self.owner.get(obj)?))
+    }
+}
+
+/// The id of a tree row's fold, the same at any depth, so a selection made in the view can open it.
+fn tree_fold_id(name: &str) -> egui::Id {
+    egui::Id::unique(("tree", name))
 }
 
 /// What picking needs from the scene shown; the vertices themselves live on the GPU. It grows
@@ -224,6 +251,9 @@ pub struct App {
     tree: Tree,
     scene: Option<SceneIndex>,
     selection: Option<Selection>,
+    /// An object selected elsewhere than in the tree: the tree opens the groups that hold its
+    /// row and scrolls to it.
+    reveal: Option<String>,
     props: Option<Value>,
     edits: HashMap<String, EditBuf>,
     error: Option<String>,
@@ -342,6 +372,7 @@ impl App {
             tree: Tree::default(),
             scene: None,
             selection: None,
+            reveal: None,
             props: None,
             edits: HashMap::new(),
             error: problem,
@@ -572,6 +603,7 @@ impl App {
         let changed_obj = self.selection.as_ref().map(|s| &s.obj) != sel.as_ref().map(|s| &s.obj);
         self.selection = sel;
         if changed_obj {
+            self.reveal = self.selection.as_ref().map(|s| s.obj.clone());
             self.props = None;
             self.edits.clear();
             if let Some(s) = &self.selection {
@@ -1325,8 +1357,17 @@ impl App {
         let roots = self.tree.roots.clone();
         let mut actions = Vec::new();
         let mut seen = HashSet::new();
+        let reveal = self.reveal.take().and_then(|obj| self.tree.row_path(&obj));
+        if let Some(path) = &reveal {
+            for (depth, name) in path.iter().enumerate().take(path.len() - 1) {
+                let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tree_fold_id(name), depth == 0);
+                fold.set_open(true);
+                fold.store(ui.ctx());
+            }
+        }
+        let scroll_to = reveal.as_ref().and_then(|p| p.last()).map(String::as_str);
         for r in &roots {
-            self.tree_node(ui, r, 0, &mut seen, &mut actions);
+            self.tree_node(ui, r, 0, &mut seen, scroll_to, &mut actions);
         }
         for a in actions {
             match a {
@@ -1342,7 +1383,7 @@ impl App {
         }
     }
 
-    fn tree_node(&self, ui: &mut egui::Ui, name: &str, depth: usize, seen: &mut HashSet<String>, actions: &mut Vec<TreeAction>) {
+    fn tree_node(&self, ui: &mut egui::Ui, name: &str, depth: usize, seen: &mut HashSet<String>, scroll_to: Option<&str>, actions: &mut Vec<TreeAction>) {
         let Some(node) = self.tree.nodes.get(name) else { return };
         if !seen.insert(name.to_string()) || depth > 32 {
             return;
@@ -1375,6 +1416,9 @@ impl App {
             }
             // Cut long names to the panel's width; the full one is in the tooltip.
             let r = ui.add(egui::Button::selectable(selected, text).truncate()).on_hover_text(tip);
+            if scroll_to == Some(name) {
+                r.scroll_to_me(None);
+            }
             if r.double_clicked() && node.kind == SKETCH {
                 actions.push(TreeAction::EditSketch(name.to_string()));
             } else if r.clicked() {
@@ -1387,12 +1431,11 @@ impl App {
                 row(ui);
             });
         } else {
-            let id = ui.make_persistent_id(("tree", name));
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, depth == 0)
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tree_fold_id(name), depth == 0)
                 .show_header(ui, row)
                 .body(|ui| {
                     for c in &node.children {
-                        self.tree_node(ui, c, depth + 1, seen, actions);
+                        self.tree_node(ui, c, depth + 1, seen, scroll_to, actions);
                     }
                 });
         }
@@ -3206,5 +3249,24 @@ mod tests {
         assert_eq!(t.owner["Pocket"], "Body");
         assert_eq!(t.owner["Fillet"], "Body001");
         assert!(!t.owner.contains_key("Box") && !t.owner.contains_key("Body"));
+    }
+
+    #[test]
+    fn a_selection_is_found_in_the_tree_through_its_groups_or_its_body() {
+        let mut t = Tree { roots: vec!["Assembly".into()], ..Default::default() };
+        for (name, kind, children) in [
+            ("Assembly", "App::Part", &["Sub", "Body"][..]),
+            ("Sub", "App::Part", &["Link"]),
+            ("Link", "App::Link", &[]),
+            ("Body", BODY, &["Pad"]),
+            ("Pad", "PartDesign::Pad", &[]),
+        ] {
+            t.nodes.insert(name.into(), node(kind, children));
+        }
+        t.build_history();
+        assert_eq!(t.row_path("Link").unwrap(), ["Assembly", "Sub", "Link"]);
+        // A feature has no row of its own: its body's is shown.
+        assert_eq!(t.row_path("Pad").unwrap(), ["Assembly", "Body"]);
+        assert!(t.row_path("Gone").is_none());
     }
 }
