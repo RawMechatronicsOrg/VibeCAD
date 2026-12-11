@@ -3464,6 +3464,7 @@ dependencies = [
  "eframe",
  "git2",
  "glam",
+ "miniz_oxide 0.9.1",
  "naga",
  "png",
  "rayon",

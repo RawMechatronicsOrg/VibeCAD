@@ -14,6 +14,7 @@ use crate::camera::{Camera, View};
 use crate::modelling::{self, Command, Op, Outcome, Pick};
 use crate::navigation::{Gesture, Held, Scheme};
 use crate::profile::{Profile, Settings};
+use crate::recent::{self, Recent};
 use crate::render::{Frame, GroundGrid, Renderer};
 use crate::scene::SceneData;
 use crate::selftest::{SelfTest, Stage, write_bmp};
@@ -24,6 +25,7 @@ use crate::worker::{Body, Event, Part, Progress, Worker};
 
 mod file_watch;
 mod handles;
+mod home;
 mod project_panel;
 mod scan_edit;
 mod scans;
@@ -341,6 +343,17 @@ pub struct App {
     /// The agent changed the document since it was opened or saved: unsaved edits then are
     /// not only the person's.
     agent_changed_since_save: bool,
+    /// The home screen and the documents opened lately (see home.rs).
+    home: home::Home,
+    /// The view is to be kept as a document's picture for the home screen.
+    thumb: Option<Thumb>,
+}
+
+/// A picture of the view to take for the home screen, once the view shows the document.
+struct Thumb {
+    doc: PathBuf,
+    /// Frames to draw first, so that the studio light's shading has settled.
+    frames: u8,
 }
 
 impl App {
@@ -376,6 +389,12 @@ impl App {
         let rs = cc.wgpu_render_state.as_ref().expect("VibeCAD needs the wgpu renderer");
         let ctx = cc.egui_ctx.clone();
         let in_freecad = attached.is_some();
+        // The self-test and a FreeCAD tab keep no list; the home screen greets a window started
+        // without a document.
+        let selftest = SelfTest::from_env().is_some();
+        let (recent, recent_problem) = if selftest || in_freecad { (Recent::off(), None) } else { Recent::load() };
+        let home = home::Home::new(&ctx, open.is_none() && !selftest && !in_freecad, recent);
+        let problem = problem.or(recent_problem);
         App {
             worker,
             attached,
@@ -445,6 +464,8 @@ impl App {
             project: None,
             show_project: s.show_project,
             agent_changed_since_save: false,
+            home,
+            thumb: None,
             update: if SelfTest::from_env().is_some() || in_freecad {
                 update::Check::default()
             } else {
@@ -460,6 +481,10 @@ impl App {
             return None;
         }
         let id = self.worker.send(cmd, args);
+        if matches!(kind, Pending::Open(_)) {
+            // The opening's progress shows in the view.
+            self.home.shown = false;
+        }
         if let Pending::Open(path) | Pending::Reload(path) = &kind {
             let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
             self.opening = Some(Opening { id, name, again: matches!(kind, Pending::Reload(_)), started: Instant::now(), done: 0, total: 0 });
@@ -887,6 +912,11 @@ impl App {
                             if matches!(kind, Pending::Open(_)) {
                                 self.project_open_failed();
                             }
+                            if matches!(kind, Pending::Open(_) | Pending::New) {
+                                if self.doc_label.is_none() && self.attached.is_none() {
+                                    self.home.show();
+                                }
+                            }
                             // A drag the solver will not follow is shown by the sketch staying put.
                             if !matches!(kind, Pending::SketchPreview) {
                                 self.error = Some(e);
@@ -935,8 +965,19 @@ impl App {
                     self.clear_points();
                     self.error = None;
                     match self.doc_path.clone() {
-                        Some(path) if opened && self.attached.is_none() => self.project_follow(&path),
+                        Some(path) if opened && self.attached.is_none() => {
+                            self.project_follow(&path);
+                            self.remember_document(&path);
+                            // A picture for the home screen, unless one newer than the file is kept.
+                            if self.wants_thumbnail(&path) && recent::thumbnail_stale(&path) {
+                                self.thumb = Some(Thumb { doc: path, frames: 5 });
+                            }
+                        }
                         _ => self.show_title(),
+                    }
+                    // Opened or new, by the person or the agent: the document takes the window.
+                    if fit {
+                        self.home.shown = false;
                     }
                     self.request("tree", json!({}), Pending::Tree);
                     self.request("scene", json!({}), Pending::Scene { fit });
@@ -999,6 +1040,10 @@ impl App {
                         if restored > 0 { " (colours kept)" } else { "" }
                     ));
                     self.commit_saved(&path, &v["steps"]);
+                    self.remember_document(&path);
+                    if self.wants_thumbnail(&path) {
+                        self.thumb = Some(Thumb { doc: path, frames: 1 });
+                    }
                 }
                 Pending::Export => {
                     self.info = Some(format!("exported {} objects to {}", v["objects"], v["path"].as_str().unwrap_or("")));
@@ -1198,6 +1243,9 @@ impl App {
         if fire(sc(cmd, egui::Key::O)) {
             self.open_dialog();
         }
+        if fire(sc(cmd, egui::Key::N)) {
+            self.new_document();
+        }
         if fire(sc(cmd | Modifiers::SHIFT, egui::Key::S)) {
             self.save(true);
         } else if fire(sc(cmd, egui::Key::S)) {
@@ -1215,6 +1263,13 @@ impl App {
             return;
         }
         let pressed = |k| ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none());
+        if self.home.shown {
+            // The view's keys do nothing on the home screen; Esc goes back to the document.
+            if pressed(egui::Key::Escape) && self.doc_label.is_some() {
+                self.home.shown = false;
+            }
+            return;
+        }
         if pressed(egui::Key::F) {
             self.fit();
         }
@@ -1262,6 +1317,7 @@ impl App {
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         let state = RibbonState {
+            home: self.home.shown,
             has_doc: self.doc_label.is_some(),
             project: self.project.is_some().then_some(self.show_project),
             has_selection: self.selection.is_some(),
@@ -1321,6 +1377,9 @@ impl App {
         }
         for a in actions {
             match a {
+                Action::Home => self.home.show(),
+                Action::LeaveHome => self.home.shown = false,
+                Action::New => self.new_document(),
                 Action::Open => self.open_dialog(),
                 Action::NewProject => self.new_project_dialog(),
                 Action::ToggleProject => self.show_project = !self.show_project,
@@ -3317,8 +3376,18 @@ impl eframe::App for App {
         self.project_tick();
         self.reload_if_changed_on_disk();
         self.shortcuts(&ctx);
+        self.open_dropped(&ctx);
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").resizable(false).show(ui, |ui| self.status_panel(ui));
+        if self.home.shown {
+            egui::CentralPanel::default().show(ui, |ui| self.home_page(ui));
+            self.drop_hint(&ctx);
+            self.keep_settings(&ctx);
+            if self.busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
         if !self.tree.history.is_empty() {
             egui::Panel::bottom("timeline").resizable(false).show(ui, |ui| self.timeline_panel(ui));
         }
@@ -3328,7 +3397,9 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        self.keep_thumbnail(&ctx);
         self.overlays(&ctx);
+        self.drop_hint(&ctx);
         self.keep_settings(&ctx);
         if self.selftest.is_some() {
             self.selftest_step(&ctx);

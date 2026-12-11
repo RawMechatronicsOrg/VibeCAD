@@ -127,6 +127,17 @@ git push origin v0.2.0
 
 ## The window
 
+Started without a file, the window opens on its home screen, as Fusion does: New design, Open
+and New project on the left, and the documents opened or saved lately as cards with a picture
+of the model, newest first. The picture is the 3D view as it was when the document was last
+opened or saved here (kept in the per-user cache folder); a document never opened here shows
+the thumbnail FreeCAD's GUI stores in the FCStd. Click a card to open it; pin it to keep it at
+the top; right-click it to show the file in Explorer, copy its path or take it off the list (the
+file stays). Type in the search box to filter by name, folder or project, and Enter opens the
+first match. HOME in the ribbon comes back here with the document still open; any other tab, or
+Esc, goes back to it. Dropping an FCStd or a `.vibecad` project anywhere on the window opens it.
+The list is `recent.json` beside the settings.
+
 The window follows the layout of the big CAD tools: a ribbon on top (FILE, EDIT, VIEW), the 3D
 view under it filling the window, the model tree and the properties of the selected object as
 translucent panels floating over the view (fold them by their header), and a view cube in the
@@ -160,7 +171,7 @@ EDGE WIDTH slider sets the edge width from 1 to 4 pixels (default 1.5).
 | double click, `F` | fit all |
 | `0` `1` `2` `3` | isometric (from the front-right), front, top, right |
 | `O` | orthographic / perspective |
-| Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+E | open, save, save as, export |
+| Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+E | new, open, save, save as, export |
 | Ctrl+Z, Ctrl+Y | undo, redo |
 | Esc | close the open command, else clear the selection |
 | Del | delete the selected object |

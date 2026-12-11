@@ -192,7 +192,7 @@ impl Profile {
 }
 
 /// Into a temporary file beside it, then renamed over it: a crash never leaves half a file.
-fn write_atomically(path: &Path, v: &impl Serialize) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, v: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -201,7 +201,7 @@ fn write_atomically(path: &Path, v: &impl Serialize) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
         env("APPDATA").map(|d| d.join("VibeCAD"))

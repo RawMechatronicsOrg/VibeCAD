@@ -23,6 +23,7 @@ mod modelling;
 mod navigation;
 mod picking;
 mod profile;
+mod recent;
 mod project;
 mod render;
 mod scene;

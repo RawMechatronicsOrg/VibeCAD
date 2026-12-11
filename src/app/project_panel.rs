@@ -183,6 +183,14 @@ fn short(id: &str) -> &str {
 impl App {
     /// Open a document, or a project and its root document.
     pub(super) fn open_path(&mut self, path: PathBuf) {
+        // Picked from the home screen or dropped on the window before FreeCAD runs: it opens
+        // once FreeCAD is ready.
+        if self.freecad.is_none() && self.worker_error.is_none() && self.attached.is_none() {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            self.info = Some(format!("{name} opens once FreeCAD has started"));
+            self.open_on_ready = Some(path);
+            return;
+        }
         if is_project_file(&path) {
             self.open_project(&path);
         } else {

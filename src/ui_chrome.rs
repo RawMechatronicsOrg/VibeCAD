@@ -24,6 +24,12 @@ pub enum Tab {
 /// What a click in the ribbon asks the app to do.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
+    /// Show the home screen: new, open, and the documents opened lately.
+    Home,
+    /// A ribbon tab was picked on the home screen: back to the document.
+    LeaveHome,
+    /// An empty document.
+    New,
     Open,
     /// Make a folder a project versioned with git.
     NewProject,
@@ -107,6 +113,8 @@ pub struct SketchRibbon {
 
 /// What the ribbon needs to know to enable and mark its buttons.
 pub struct RibbonState {
+    /// The home screen is shown: no tab is, and the tabs' buttons are not.
+    pub home: bool,
     pub has_doc: bool,
     /// A project is open; whether its panel is shown.
     pub project: Option<bool>,
@@ -146,13 +154,19 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
         if let Some(sk) = &s.sketch {
             let _ = ui.selectable_label(true, RichText::new(format!("SKETCH · {}", sk.label)).small().strong().color(Color32::from_rgb(230, 140, 50)));
         }
+        if ui.selectable_label(s.home, RichText::new("HOME").small().strong()).on_hover_text("New, open, and the documents opened lately").clicked() && !s.home {
+            out.push(Action::Home);
+        }
         for (t, name) in [(Tab::File, "FILE"), (Tab::Edit, "EDIT"), (Tab::View, "VIEW"), (Tab::Scan, "SCAN"), (Tab::Agentic, "AGENTIC")] {
             let mut text = RichText::new(name).small().strong();
             if t == Tab::Agentic && s.agent_running {
                 text = text.color(ui.visuals().selection.bg_fill); // the agent is working
             }
-            if ui.selectable_label(*tab == t, text).clicked() {
+            if ui.selectable_label(!s.home && *tab == t, text).clicked() {
                 *tab = t;
+                if s.home {
+                    out.push(Action::LeaveHome);
+                }
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), status);
@@ -160,6 +174,9 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        if s.home {
+            return;
+        }
         if let Some(sk) = &s.sketch {
             sketch_groups(ui, &mut out, sk);
             return;
@@ -167,6 +184,7 @@ pub fn ribbon(ui: &mut egui::Ui, tab: &mut Tab, s: &RibbonState, status: impl Fn
         match tab {
             Tab::File => {
                 group(ui, "DOCUMENT", |ui| {
+                    button(ui, &mut out, Action::New, Icon::New, "New", s.can_open, false, "An empty document (Ctrl+N)");
                     button(ui, &mut out, Action::Open, Icon::Open, "Open", s.can_open, false, "Ctrl+O");
                     button(ui, &mut out, Action::Save, Icon::Save, "Save", s.has_doc, false, "Ctrl+S");
                     button(ui, &mut out, Action::SaveAs, Icon::SaveAs, "Save as", s.has_doc, false, "Ctrl+Shift+S");
@@ -436,6 +454,8 @@ fn group(ui: &mut egui::Ui, caption: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// Ribbon icons, drawn with lines so they do not depend on what the fonts contain.
 #[derive(Clone, Copy)]
 enum Icon {
+    /// A sheet with a plus: a new document.
+    New,
     Open,
     /// A folder with a plus: a new project.
     NewProject,
@@ -536,6 +556,12 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         }).collect()
     };
     match icon {
+        Icon::New => {
+            poly(&[(0.2, 0.08), (0.6, 0.08), (0.8, 0.28), (0.8, 0.92), (0.2, 0.92)], true);
+            poly(&[(0.6, 0.08), (0.6, 0.28), (0.8, 0.28)], false);
+            p.line_segment([at(0.5, 0.45), at(0.5, 0.75)], s);
+            p.line_segment([at(0.35, 0.6), at(0.65, 0.6)], s);
+        }
         Icon::Open => {
             poly(&[(0.05, 0.25), (0.4, 0.25), (0.5, 0.35), (0.95, 0.35), (0.95, 0.85), (0.05, 0.85)], true);
             poly(&[(0.05, 0.85), (0.2, 0.5), (1.0, 0.5), (0.95, 0.85)], false);
