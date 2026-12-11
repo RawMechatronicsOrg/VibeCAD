@@ -232,7 +232,9 @@ mod tests {
     fn an_assembly_comes_with_its_parts_and_a_second_one_links_to_them() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
         let root = std::env::temp_dir().join(format!("vibecad-add-test-{}-{nanos}", std::process::id()));
-        let (src, folder) = (root.join("src"), root.join("proj"));
+        // The project sits deeper than the sources: links kept relative to the sources' folders
+        // would point outside it.
+        let (src, folder) = (root.join("src"), root.join("deep").join("proj"));
         std::fs::create_dir_all(src.join("parts")).unwrap();
         std::fs::create_dir_all(src.join("asm")).unwrap();
         let py = |p: &Path| p.to_string_lossy().replace('\\', "/");

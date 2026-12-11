@@ -4980,7 +4980,7 @@ def _copy_documents(job, out):
                 save_document(d)
                 restore_gui_files(d.FileName, gui)
                 out["relinked"].append(d.FileName)
-                saved.append(d.FileName)
+                saved.append((d.FileName, os.path.dirname(d.FileName)))
             continue
         target = targets[key]
         source = d.FileName
@@ -4997,12 +4997,19 @@ def _copy_documents(job, out):
             raise IOError("FreeCAD did not write %s, the copy of %s" % (target, source))
         restore_gui_files(target, gui)
         out["copied"].append({"from": source, "to": target})
-        saved.append(target)
-    # A document not copied again was not saved where its copy is: FreeCAD wrote the links to
-    # it as links to its source. Point them at the copy.
-    if reuse:
-        for path in saved:
-            relink_file(path, reuse)
+        saved.append((target, os.path.dirname(source)))
+    # FreeCAD keeps a link's path relative to the folder the linking document was opened from, so
+    # a copy's links are written relative to its source's folder (or as absolute paths, from
+    # another drive); and a document not copied again was not saved where its copy is, so the
+    # links to it name its source. Write every link again relative to the copy's own folder, to
+    # where the linked document is now: the project then works wherever its folder goes.
+    where = {}
+    for key, d in docs.items():
+        now = reuse.get(key) or targets.get(key) or d.FileName
+        where[key] = now
+        where[_norm(now)] = now
+    for path, base in saved:
+        relink_file(path, where, base)
 
 
 @contextlib.contextmanager
@@ -5022,17 +5029,18 @@ def _whole_documents():
             group.RemBool("NoPartialLoading")
 
 
-def relink_file(path, moved):
+def relink_file(path, moved, base=None):
     """Rewrite the links of a saved document ({normalised file it links to: file to link to
-    instead}) in its Document.xml, as FreeCAD writes them: <XLink file="..."> relative to the
-    document's folder."""
+    instead}) in its Document.xml, as FreeCAD reads them: <XLink file="..."> relative to the
+    document's folder. A relative link is read from `base` (the document's folder when None)."""
     folder = os.path.dirname(os.path.abspath(path))
+    base = os.path.abspath(base) if base else folder
 
     def swap(m):
         value = html.unescape(m.group(2))
         if not value:
             return m.group(0)
-        target = value if os.path.isabs(value) else os.path.join(folder, value)
+        target = value if os.path.isabs(value) else os.path.join(base, value)
         new = moved.get(_norm(target))
         if new is None:
             return m.group(0)
@@ -5040,6 +5048,8 @@ def relink_file(path, moved):
             rel = os.path.relpath(new, folder).replace(os.sep, "/")
         except ValueError:  # another drive
             rel = os.path.abspath(new).replace(os.sep, "/")
+        if rel == value:
+            return m.group(0)
         return m.group(1) + _xml_attr(rel) + m.group(3)
 
     with zipfile.ZipFile(path) as z:
